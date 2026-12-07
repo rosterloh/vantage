@@ -440,6 +440,21 @@ pub(crate) fn configure_ice(webrtcbin: &gst::Element, ice_servers: &[IceServer])
         tracing::warn!("VANTAGE_FORCE_RELAY set — ICE restricted to relay candidates");
     }
 
+    match crate::interfaces::from_env() {
+        Ok(addrs) if !addrs.is_empty() => {
+            use gst_webrtc::prelude::WebRTCICEExt;
+            let ice: gst_webrtc::WebRTCICE = webrtcbin.property("ice-agent");
+            for addr in &addrs {
+                // Once any address is added, libnice gathers host candidates only on those.
+                if !ice.emit_add_local_ip_address(&addr.to_string()) {
+                    tracing::warn!("ICE agent rejected local address {addr}");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("{e:#} — gathering ICE candidates on every interface"),
+    }
+
     for s in ice_servers {
         for url in &s.urls {
             if url.starts_with("stun:") && !url.starts_with("stun://") {
