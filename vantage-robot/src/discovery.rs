@@ -3,12 +3,13 @@
 //! unreachable. The direct path reuses the shared `RobotMedia` engine and applies
 //! the same teleop watchdog as the coordinator path — no safety regression offline.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use tokio::net::TcpListener;
 use vantage_protocol::SessionId;
 use vantage_protocol::discovery::{MDNS_SERVICE_TYPE, advert_txt};
@@ -51,10 +52,20 @@ pub async fn serve_direct(media: Arc<RobotMedia>) -> Result<u16> {
     Ok(port)
 }
 
-/// Advertise this robot as a `_vantage._tcp` service. The returned daemon must be
+/// Advertise this robot as a `_vantage._tcp` service on the interfaces holding
+/// `addrs`, or on all of them when `addrs` is empty. The returned daemon must be
 /// kept alive for the advertisement to persist.
-pub fn advertise(info: &RobotInfo, port: u16) -> Result<ServiceDaemon> {
+pub fn advertise(info: &RobotInfo, port: u16, addrs: &[IpAddr]) -> Result<ServiceDaemon> {
     let daemon = ServiceDaemon::new().context("start mDNS daemon")?;
+    if !addrs.is_empty() {
+        daemon
+            .disable_interface(IfKind::All)
+            .context("restrict mDNS interfaces")?;
+        let kinds: Vec<IfKind> = addrs.iter().map(|a| IfKind::Addr(*a)).collect();
+        daemon
+            .enable_interface(kinds)
+            .context("restrict mDNS interfaces")?;
+    }
     let instance = info.id.0.clone();
     let host = format!("vantage-{}.local.", info.id.0);
     let service = ServiceInfo::new(

@@ -136,7 +136,9 @@ async fn main() -> Result<()> {
     // LAN fast path: direct signalling listener + mDNS advertisement, independent of
     // the coordinator so an offline LAN client can still discover and connect.
     let direct_port = discovery::serve_direct(media.clone()).await?;
-    let _mdns = match discovery::advertise(&robot_info, direct_port) {
+    // Checked here so a typo stops the robot instead of advertising everything.
+    let addrs = vantage_signalling::interfaces::from_env()?;
+    let _mdns = match discovery::advertise(&robot_info, direct_port, &addrs) {
         Ok(daemon) => Some(daemon),
         Err(e) => {
             tracing::warn!("mDNS advertise failed: {e}");

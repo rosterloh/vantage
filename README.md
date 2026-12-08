@@ -100,6 +100,15 @@ over `/ice`.
 See **[docs/turn-setup.md](docs/turn-setup.md)** for full metered.ca and coturn-on-a-VPS
 setup, and the foundation plan for the forced-relay test.
 
+### Runtime: network interfaces
+
+By default the robot advertises every interface over mDNS, and both robot and
+client offer ICE host candidates on every interface, including docker0, VPN and
+link-local ones. Set `VANTAGE_INTERFACES` to a comma-separated list of local IP
+addresses (e.g. `192.168.1.10,10.8.0.2`) to advertise only those. An invalid
+entry stops the robot at startup; the client warns and uses every interface.
+STUN and TURN candidates are still gathered as usual.
+
 ## Build & test
 
 ```bash
