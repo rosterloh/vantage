@@ -40,7 +40,13 @@ pub struct RobotMedia {
     raw_frames_rx: tokio::sync::Mutex<mpsc::Receiver<RawFrame>>,
     /// SSH tunnels; `None` (the default) closes every operator-created channel.
     ssh: Option<SshTunnelConfig>,
+    /// Each live consumer's GCC estimate (bit/s, 0 = none yet). The shared encoder
+    /// runs at their minimum so no consumer's link is overdriven (#68).
+    estimates: Estimates,
 }
+
+type Estimates =
+    std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicU32>>>>;
 
 impl RobotMedia {
     pub fn new(ice_servers: &[IceServer]) -> Result<Self> {
@@ -150,6 +156,7 @@ impl RobotMedia {
             ice_servers: ice_servers.to_vec(),
             raw_frames_rx: tokio::sync::Mutex::new(raw_frames_rx),
             ssh: None,
+            estimates: Estimates::default(),
         })
     }
 
@@ -216,21 +223,18 @@ impl RobotMedia {
         );
 
         // transport-cc adaptive bitrate: attach rtpgccbwe as an aux sender so
-        // the encoder bitrate tracks the GCC estimate.
+        // the encoder bitrate tracks the lowest GCC estimate across consumers.
         //
         // GUARD: check for factory availability BEFORE connecting the signal.
         // request-aux-sender REQUIRES a non-None GstElement return; returning None
         // panics in GLib's closure marshaller. So we only connect when the factory
         // is confirmed present. On this host rtpgccbwe is absent → log once, skip.
         let gcc_bps = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        self.estimates.lock().unwrap().push(gcc_bps.clone());
         if gst::ElementFactory::find("rtpgccbwe").is_some() {
             let enc_weak = self.enc.downgrade();
             let gcc_bps = gcc_bps.clone();
-            let unit = self
-                .enc
-                .factory()
-                .map(|f| crate::encoder::bitrate_unit(f.name().as_str()))
-                .unwrap_or(crate::encoder::BitrateUnit::Kbps);
+            let estimates = self.estimates.clone();
             webrtcbin.connect("request-aux-sender", false, move |_vals| {
                 let gcc = match gst::ElementFactory::make("rtpgccbwe").build() {
                     Ok(g) => g,
@@ -249,21 +253,13 @@ impl RobotMedia {
                 };
                 let enc_weak = enc_weak.clone();
                 let gcc_bps = gcc_bps.clone();
+                let estimates = estimates.clone();
                 gcc.connect("notify::estimated-bitrate", false, move |args| {
                     let gcc_el = args[0].get::<gst::Element>().ok()?;
                     let bps: u32 = gcc_el.property("estimated-bitrate");
                     gcc_bps.store(bps, std::sync::atomic::Ordering::Relaxed);
-                    // Clamp to 300–2500 kbit/s, then scale to the encoder's unit.
-                    let kbps = (bps / 1000).clamp(300, 2500);
-                    let value = match unit {
-                        crate::encoder::BitrateUnit::Kbps => kbps,
-                        crate::encoder::BitrateUnit::Bps => kbps.saturating_mul(1000),
-                    };
                     if let Some(enc) = enc_weak.upgrade() {
-                        enc.set_property("bitrate", value);
-                        tracing::debug!(
-                            "adaptive bitrate: {value} ({unit:?}) from estimate {bps} bit/s"
-                        );
+                        apply_min_bitrate(&enc, &estimates);
                     }
                     None
                 });
@@ -376,10 +372,17 @@ impl RobotMedia {
             rtptee_pad,
             forwarder,
             tunnels,
+            gcc_bps,
             ..
         } = consumer;
         tracing::info!("removing consumer {session}");
         self.set_viewers(|n| n.saturating_sub(1));
+        // Drop this consumer's estimate so the survivors set the rate again.
+        self.estimates
+            .lock()
+            .unwrap()
+            .retain(|e| !std::sync::Arc::ptr_eq(e, &gcc_bps));
+        apply_min_bitrate(&self.enc, &self.estimates);
         forwarder.abort();
         // Drop every SSH connection riding on this session.
         tunnels.lock().unwrap().abort_all();
@@ -427,6 +430,37 @@ impl RobotMedia {
     pub fn shutdown(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
+}
+
+/// Set the shared encoder to the lowest live GCC estimate, so the weakest consumer's
+/// link is never overdriven. No-op until some consumer has an estimate.
+fn apply_min_bitrate(enc: &gst::Element, estimates: &Estimates) {
+    let live: Vec<u32> = estimates
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    let Some(bps) = min_estimate(&live) else {
+        return;
+    };
+    let unit = enc
+        .factory()
+        .map(|f| crate::encoder::bitrate_unit(f.name().as_str()))
+        .unwrap_or(crate::encoder::BitrateUnit::Kbps);
+    // Clamp to 300–2500 kbit/s, then scale to the encoder's unit.
+    let kbps = (bps / 1000).clamp(300, 2500);
+    let value = match unit {
+        crate::encoder::BitrateUnit::Kbps => kbps,
+        crate::encoder::BitrateUnit::Bps => kbps.saturating_mul(1000),
+    };
+    enc.set_property("bitrate", value);
+    tracing::debug!("adaptive bitrate: {value} ({unit:?}) from min estimate {bps} bit/s");
+}
+
+/// Lowest estimate among consumers that have one (0 = no estimate yet).
+fn min_estimate(estimates: &[u32]) -> Option<u32> {
+    estimates.iter().copied().filter(|&b| b > 0).min()
 }
 
 /// Monotonic suffix for consumer element names (see `add_consumer`).
@@ -724,6 +758,28 @@ mod tests {
             username: None,
             credential: None,
         }]
+    }
+
+    #[test]
+    fn min_estimate_ignores_consumers_without_one() {
+        assert_eq!(min_estimate(&[]), None);
+        assert_eq!(min_estimate(&[0, 0]), None);
+        assert_eq!(min_estimate(&[2_500_000, 0, 600_000]), Some(600_000));
+    }
+
+    #[tokio::test]
+    async fn removed_consumer_leaves_the_estimate_list() {
+        let media = RobotMedia::new(&[]).expect("robot media builds");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let a = media
+            .add_consumer(SessionId("a".into()), tx.clone())
+            .unwrap();
+        let b = media.add_consumer(SessionId("b".into()), tx).unwrap();
+        assert_eq!(media.estimates.lock().unwrap().len(), 2);
+        media.remove_consumer(a);
+        let left = media.estimates.lock().unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&left[0], &b.gcc_bps));
     }
 
     #[tokio::test]
