@@ -432,12 +432,23 @@ fn selected_candidate_types(stats: &gst::StructureRef) -> Option<(String, String
 pub(crate) fn configure_ice(webrtcbin: &gst::Element, ice_servers: &[IceServer]) {
     // Test/diagnostic toggle: force ICE onto the TURN relay so the relay path can
     // be validated on a single host (where host candidates would otherwise win).
+    // Only robots get TURN; a peer without it would gather no candidates at all.
     if std::env::var("VANTAGE_FORCE_RELAY").is_ok_and(|v| v != "0" && !v.is_empty()) {
-        webrtcbin.set_property(
-            "ice-transport-policy",
-            gst_webrtc::WebRTCICETransportPolicy::Relay,
-        );
-        tracing::warn!("VANTAGE_FORCE_RELAY set — ICE restricted to relay candidates");
+        if ice_servers
+            .iter()
+            .any(|s| s.urls.iter().any(|u| u.starts_with("turn:")))
+        {
+            webrtcbin.set_property(
+                "ice-transport-policy",
+                gst_webrtc::WebRTCICETransportPolicy::Relay,
+            );
+            tracing::warn!("VANTAGE_FORCE_RELAY set — ICE restricted to relay candidates");
+        } else {
+            tracing::warn!(
+                "VANTAGE_FORCE_RELAY ignored: no TURN server here (only robots relay); \
+                 set it on the robot"
+            );
+        }
     }
 
     match crate::interfaces::from_env() {
@@ -469,7 +480,12 @@ pub(crate) fn configure_ice(webrtcbin: &gst::Element, ice_servers: &[IceServer])
                     .trim_start_matches("turn://")
                     .trim_start_matches("turn:");
                 let with_creds = match (&s.username, &s.credential) {
-                    (Some(u), Some(p)) => format!("turn://{u}:{p}@{host}"),
+                    // Escaped: minted credentials hold `:` and base64 `/+=`; libnice
+                    // unescapes them.
+                    (Some(u), Some(p)) => {
+                        let esc = |v: &str| glib::uri_escape_string(v, None::<&str>, false);
+                        format!("turn://{}:{}@{host}", esc(u), esc(p))
+                    }
                     _ => format!("turn://{host}"),
                 };
                 let _ = webrtcbin.emit_by_name::<bool>("add-turn-server", &[&with_creds]);

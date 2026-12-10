@@ -92,10 +92,11 @@ gst-inspect-1.0 webrtcbin                       # should print element details
 
 The coordinator hands ICE servers to peers. A public STUN server is used by
 default. For the relay path (when no direct connection is possible) a TURN server
-is required — for the PoC, the metered.ca free tier or a self-hosted `coturn`, both
-with static credentials. The coordinator reads `VANTAGE_TURN_URL`,
-`VANTAGE_TURN_USER`, and `VANTAGE_TURN_PASS` (see the table below) and serves them
-over `/ice`.
+is required: the metered.ca free tier (static credentials) or a self-hosted
+`coturn` (short-lived credentials via `VANTAGE_TURN_SECRET`). The coordinator serves
+TURN over `/ice` to robots only (`/ice?robot=<id>`); operators get STUN only, since
+the robot's relay candidate is enough for a connection. Robots refresh minted
+credentials at half their lifetime.
 
 See **[docs/turn-setup.md](docs/turn-setup.md)** for full metered.ca and coturn-on-a-VPS
 setup, and the foundation plan for the forced-relay test.
@@ -153,8 +154,10 @@ RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-clien
 |---------------------|------------------|---------|
 | `VANTAGE_BIND`      | `0.0.0.0:8080`   | Listen address. |
 | `VANTAGE_TURN_URL`  | _(unset)_        | TURN server URL; when set, added to the ICE config handed to peers. |
-| `VANTAGE_TURN_USER` | _(unset)_        | TURN username (static credential for the PoC). |
-| `VANTAGE_TURN_PASS` | _(unset)_        | TURN credential. |
+| `VANTAGE_TURN_SECRET` | _(unset)_      | coturn `static-auth-secret`; when set, robots get credentials minted per robot (TURN REST API). |
+| `VANTAGE_TURN_TTL_SECS` | `3600`       | Lifetime of minted credentials. |
+| `VANTAGE_TURN_USER` | _(unset)_        | Static TURN username, used when no secret is set. |
+| `VANTAGE_TURN_PASS` | _(unset)_        | Static TURN credential. |
 | `VANTAGE_COORDINATOR_TOKEN` | _(unset)_ | Shared bearer token (see [Security](#security) below). |
 
 ## SSH over WebRTC

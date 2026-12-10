@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
 
     // ICE is fetched from the coordinator, but on the offline LAN path the coordinator
     // is unreachable — fall back to STUN-only (host candidates carry the LAN).
-    let ice = fetch_ice(&coord, token.as_deref())
+    let ice = fetch_ice(&coord, token.as_deref(), &id)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("ICE fetch failed ({e}) — using STUN-only defaults (LAN/direct path)");
@@ -66,6 +66,13 @@ async fn main() -> Result<()> {
     // plus the raw pre-encode branch. Built (and PLAYed) once; encoder runs once.
     // The same engine serves both the coordinator and LAN paths, so SSH applies to both.
     let media = Arc::new(RobotMedia::new(&ice)?.with_ssh(ssh));
+    tokio::spawn(refresh_ice(
+        media.clone(),
+        coord.clone(),
+        token.clone(),
+        id.clone(),
+        ice,
+    ));
     // Sessions whose telemetry data channel is open.
     let mut dc_open: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
     // Teleop disconnect failsafe: no command is acted on unless its session is live.
@@ -360,9 +367,54 @@ fn act_on_control(session: &SessionId, msg: vantage_protocol::ControlMsg) {
     }
 }
 
-async fn fetch_ice(coord: &str, token: Option<&str>) -> Result<Vec<IceServer>> {
+/// Re-fetch ICE before short-lived TURN credentials expire, and swap them into
+/// `media` so new sessions never wait on the coordinator. Ends if none expire.
+async fn refresh_ice(
+    media: Arc<RobotMedia>,
+    coord: String,
+    token: Option<String>,
+    id: RobotId,
+    mut ice: Vec<IceServer>,
+) {
+    const RETRY: Duration = Duration::from_secs(30);
+    while let Some(wait) = refresh_after(&ice, std::time::SystemTime::now()) {
+        tokio::time::sleep(wait.max(RETRY)).await;
+        match fetch_ice(&coord, token.as_deref(), &id).await {
+            Ok(fresh) => {
+                tracing::info!("TURN credentials refreshed");
+                media.set_ice_servers(fresh.clone());
+                ice = fresh;
+            }
+            // Keep the old list: retry after RETRY (the `max` above).
+            Err(e) => tracing::warn!("ICE refresh failed ({e}); retrying"),
+        }
+    }
+}
+
+/// Half the remaining lifetime of the soonest-expiring TURN credential, whose
+/// username is `<expiry unix secs>:<id>` (TURN REST API); `None` if none expire.
+fn refresh_after(ice: &[IceServer], now: std::time::SystemTime) -> Option<Duration> {
+    let expiry = ice
+        .iter()
+        .filter_map(|s| {
+            s.username
+                .as_deref()?
+                .split_once(':')?
+                .0
+                .parse::<u64>()
+                .ok()
+        })
+        .min()?;
+    let expiry = std::time::UNIX_EPOCH + Duration::from_secs(expiry);
+    Some(expiry.duration_since(now).unwrap_or_default() / 2)
+}
+
+async fn fetch_ice(coord: &str, token: Option<&str>, id: &RobotId) -> Result<Vec<IceServer>> {
     let http = coord.replacen("ws", "http", 1); // ws://host -> http://host, wss:// -> https://
-    let mut req = reqwest::Client::new().get(format!("{http}/ice"));
+    // Naming the robot is what earns a TURN relay; operators get STUN only.
+    let mut req = reqwest::Client::new()
+        .get(format!("{http}/ice"))
+        .query(&[("robot", &id.0)]);
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }
@@ -373,4 +425,28 @@ async fn fetch_ice(coord: &str, token: Option<&str>) -> Result<Vec<IceServer>> {
         .json::<Vec<IceServer>>()
         .await?;
     Ok(servers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(username: &str) -> IceServer {
+        IceServer {
+            urls: vec!["turn:relay:3478".into()],
+            username: Some(username.into()),
+            credential: Some("x".into()),
+        }
+    }
+
+    #[test]
+    fn refresh_at_half_the_remaining_ttl() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+        let ice = [default_ice().remove(0), turn("4600:r"), turn("2000:r")];
+        assert_eq!(refresh_after(&ice, now), Some(Duration::from_secs(500)));
+        // Expired: refresh now. Static credentials: never.
+        assert_eq!(refresh_after(&[turn("10:r")], now), Some(Duration::ZERO));
+        assert_eq!(refresh_after(&[turn("vantage")], now), None);
+        assert_eq!(refresh_after(&default_ice(), now), None);
+    }
 }

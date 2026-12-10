@@ -690,3 +690,47 @@ async fn pinging_client_is_not_reaped() {
 
     heartbeat.abort();
 }
+
+#[tokio::test]
+async fn only_robots_get_turn_and_it_is_short_lived() {
+    use vantage_coordinator::turn::{Turn, TurnCreds};
+    use vantage_protocol::signalling::IceServer;
+    let state = AppState::with_config(Duration::from_secs(15), Duration::from_secs(20), vec![])
+        .with_turn(Turn {
+            url: "turn:relay.example:3478".into(),
+            creds: TurnCreds::Ephemeral {
+                secret: "s3cret".into(),
+                ttl: Duration::from_secs(600),
+            },
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router(Arc::new(state)))
+            .await
+            .unwrap();
+    });
+    let get = |q: &'static str| async move {
+        reqwest::get(format!("http://{addr}/ice{q}"))
+            .await
+            .unwrap()
+            .json::<Vec<IceServer>>()
+            .await
+            .unwrap()
+    };
+
+    assert!(get("").await.iter().all(|s| s.username.is_none()));
+    let robot = get("?robot=robot-1").await;
+    let turn = robot.iter().find(|s| s.username.is_some()).expect("TURN");
+    let (expiry, id) = turn.username.as_deref().unwrap().split_once(':').unwrap();
+    assert_eq!(id, "robot-1");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expiry: u64 = expiry.parse().unwrap();
+    assert!(
+        (now + 590..=now + 610).contains(&expiry),
+        "{expiry} vs {now}"
+    );
+}

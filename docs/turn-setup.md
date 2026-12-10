@@ -10,14 +10,22 @@ free tier (fastest to start) or a **self-hosted coturn** on a VPS (full control)
 
 ## How Vantage consumes TURN config
 
-The coordinator reads TURN settings from three environment variables and serves the
-combined STUN+TURN list to every peer over `GET /ice`:
+The coordinator reads TURN settings from the environment. `GET /ice` returns STUN
+to everyone and adds TURN only for robots (`GET /ice?robot=<id>`): one relay
+candidate is enough for a connection, so operators never hold a relay credential.
 
-| Env var             | Required | Example                               |
-|---------------------|----------|---------------------------------------|
-| `VANTAGE_TURN_URL`  | yes      | `turn:standard.relay.metered.ca:80`   |
-| `VANTAGE_TURN_USER` | yes      | `your-metered-username`               |
-| `VANTAGE_TURN_PASS` | yes      | `your-metered-credential`             |
+| Env var                 | Required | Example                             |
+|-------------------------|----------|-------------------------------------|
+| `VANTAGE_TURN_URL`      | yes      | `turn:standard.relay.metered.ca:80` |
+| `VANTAGE_TURN_SECRET`   | or ↓     | coturn `static-auth-secret`         |
+| `VANTAGE_TURN_TTL_SECS` | no       | `3600` (default)                    |
+| `VANTAGE_TURN_USER`     | or ↑     | `your-metered-username`             |
+| `VANTAGE_TURN_PASS`     | or ↑     | `your-metered-credential`           |
+
+With `VANTAGE_TURN_SECRET` the coordinator mints credentials per robot (TURN REST
+API): `username = <expiry>:<robot-id>`, `credential = base64(HMAC-SHA1(secret,
+username))`. The robot re-fetches `/ice` at half their lifetime; new sessions use the
+latest set without waiting. Otherwise the static pair is served, to robots only.
 
 A peer fetches `/ice`, and `vantage-signalling` normalizes each entry into the form
 `webrtcbin`/libnice require:
@@ -34,13 +42,12 @@ A peer fetches `/ice`, and `vantage-signalling` normalizes each entry into the f
    not `turns:` (TURN-over-TLS). Use a non-TLS `turn:` URL for now. Adding `turns:`
    is a small follow-up in `vantage-signalling/src/peer.rs` if a TLS relay is needed
    to punch through restrictive corporate firewalls.
-3. **Static credentials only.** Ephemeral/time-limited credentials (metered's
-   HMAC/REST API, or coturn's `use-auth-secret`) are deferred per the spec.
-4. **Credentials are passed as a `turn://user:pass@host` URI.** If a password
-   contains `@`, `:`, or `/`, that URI breaks. Metered's *static* dashboard
-   credentials are alphanumeric and fine; metered's *HMAC/API* credentials are
-   base64 (can contain `/ + =`) and would need percent-encoding or a non-URI API —
-   another reason the static-credential path is the simple one for the PoC.
+3. **Short-lived credentials need coturn.** `VANTAGE_TURN_SECRET` implements
+   coturn's `use-auth-secret`. Metered's API-key endpoint is not supported; use its
+   static pair.
+4. **The robot claims its id.** `/ice?robot=` is behind the shared bearer token
+   only, so any token holder can ask for a relay credential. It expires after the
+   TTL, which bounds the damage.
 
 ### The coordinator loads `.env`
 `vantage-coordinator` calls `dotenvy::dotenv()` at startup, so a `.env` in the
@@ -125,7 +132,14 @@ sudo ufw allow 49152:65535/udp
 
 ### 3. Configure `/etc/turnserver.conf`
 
-Static long-term credentials (matches what Vantage sends):
+Short-lived credentials (recommended; set `VANTAGE_TURN_SECRET` to the same value):
+
+```ini
+use-auth-secret
+static-auth-secret=CHANGE_ME_LONG_RANDOM_SECRET
+```
+
+in place of `lt-cred-mech` and `user=` below. Or static long-term credentials:
 
 ```ini
 # Listening
@@ -197,6 +211,7 @@ page and confirm a `relay` candidate appears.
 ICE prefers direct paths, so on a LAN it will never pick the relay on its own. To
 prove the relay actually works, force `relay`-only ICE (see the foundation plan,
 Task 12, step 3): gate `ice-transport-policy=relay` on `webrtcbin` behind an env
-flag (e.g. `VANTAGE_FORCE_RELAY=1`), or firewall-drop host/srflx candidates. Then run
+flag (e.g. `VANTAGE_FORCE_RELAY=1`, set on the **robot**: only it has TURN, and a
+client sets it to no effect), or firewall-drop host/srflx candidates. Then run
 coordinator + robot + client with the TURN env set and confirm telemetry still
 flows and the selected candidate pair is `relay`.

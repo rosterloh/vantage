@@ -36,7 +36,8 @@ pub struct RobotMedia {
     valve: gst::Element,
     /// Connected consumers; the lock also orders valve open/close with the count.
     viewers: std::sync::Mutex<usize>,
-    ice_servers: Vec<IceServer>,
+    /// Latest ICE config; swapped when the robot refreshes short-lived TURN credentials.
+    ice_servers: std::sync::RwLock<Vec<IceServer>>,
     raw_frames_rx: tokio::sync::Mutex<mpsc::Receiver<RawFrame>>,
     /// SSH tunnels; `None` (the default) closes every operator-created channel.
     ssh: Option<SshTunnelConfig>,
@@ -153,11 +154,16 @@ impl RobotMedia {
             enc,
             valve,
             viewers: std::sync::Mutex::new(0),
-            ice_servers: ice_servers.to_vec(),
+            ice_servers: std::sync::RwLock::new(ice_servers.to_vec()),
             raw_frames_rx: tokio::sync::Mutex::new(raw_frames_rx),
             ssh: None,
             estimates: Estimates::default(),
         })
+    }
+
+    /// Use `servers` for consumers added from now on (live sessions keep theirs).
+    pub fn set_ice_servers(&self, servers: Vec<IceServer>) {
+        *self.ice_servers.write().unwrap() = servers;
     }
 
     /// Accept operator-created `ssh` channels and bridge each to `cfg.target`.
@@ -199,7 +205,7 @@ impl RobotMedia {
             .property("bundle-policy", gst_webrtc::WebRTCBundlePolicy::MaxBundle)
             .build()
             .context("webrtcbin missing — install gst-plugins-bad")?;
-        configure_ice(&webrtcbin, &self.ice_servers);
+        configure_ice(&webrtcbin, &self.ice_servers.read().unwrap());
         wire_local_ice(&webrtcbin, &tx);
         let queue = gst::ElementFactory::make("queue")
             .property_from_str("leaky", "downstream")

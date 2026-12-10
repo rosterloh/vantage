@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -13,6 +13,7 @@ use vantage_protocol::{FleetStats, RobotId, SessionId};
 
 use crate::registry::Registry;
 use crate::sessions::Sessions;
+use crate::turn::Turn;
 
 /// One connected peer's outbound channel (robot or client). Bounded: a peer this
 /// far behind is not reading its socket, so further messages to it are dropped
@@ -43,7 +44,10 @@ pub struct AppState {
     /// The token lets cleanup tell whether the entry still belongs to the socket
     /// tearing itself down, or was already replaced by a reconnect.
     pub peers: Mutex<std::collections::HashMap<String, (u64, Outbound)>>,
+    /// STUN servers, served to every peer.
     pub ice_servers: Vec<IceServer>,
+    /// TURN relay, served only to robots (`/ice?robot=<id>`).
+    pub turn: Option<Turn>,
     /// No inbound frame within this window on a peer socket ⇒ reap it.
     pub idle_timeout: Duration,
     /// When set, every route except /healthz requires `Authorization: Bearer <token>`.
@@ -52,13 +56,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn from_env() -> Self {
-        let mut ice = vantage_protocol::signalling::default_ice();
-        if let Ok(turn_url) = std::env::var("VANTAGE_TURN_URL") {
-            ice.push(IceServer {
-                urls: vec![turn_url],
-                username: std::env::var("VANTAGE_TURN_USER").ok(),
-                credential: std::env::var("VANTAGE_TURN_PASS").ok(),
-            });
+        let turn = Turn::from_env();
+        if let Some(Turn {
+            creds: crate::turn::TurnCreds::Static { .. },
+            ..
+        }) = &turn
+        {
+            tracing::warn!(
+                "TURN uses static credentials; set VANTAGE_TURN_SECRET for short-lived ones"
+            );
         }
         let auth_token = std::env::var("VANTAGE_COORDINATOR_TOKEN")
             .ok()
@@ -73,7 +79,8 @@ impl AppState {
             registry: Mutex::new(Registry::new(Duration::from_secs(15))),
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
-            ice_servers: ice,
+            ice_servers: vantage_protocol::signalling::default_ice(),
+            turn,
             idle_timeout: PEER_IDLE_TIMEOUT,
             auth_token,
         }
@@ -87,9 +94,16 @@ impl AppState {
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
             ice_servers,
+            turn: None,
             idle_timeout,
             auth_token: None,
         }
+    }
+
+    /// Serve a TURN relay to robots.
+    pub fn with_turn(mut self, turn: Turn) -> Self {
+        self.turn = Some(turn);
+        self
     }
 
     /// Enable bearer-token auth on all routes except /healthz.
@@ -143,8 +157,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn ice_servers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.ice_servers.clone())
+#[derive(serde::Deserialize)]
+struct IceQuery {
+    /// Set by robots; only they get a TURN relay.
+    robot: Option<String>,
+}
+
+async fn ice_servers(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<IceQuery>,
+) -> impl IntoResponse {
+    let mut servers = state.ice_servers.clone();
+    if let (Some(turn), Some(robot)) = (&state.turn, q.robot) {
+        servers.push(turn.ice_server(&RobotId(robot), std::time::SystemTime::now()));
+    }
+    Json(servers)
 }
 
 /// Session-derived fleet statistics. Prune first so the provider count is accurate
