@@ -13,6 +13,7 @@ use vantage_protocol::{FleetStats, RobotId, SessionId};
 
 use crate::registry::Registry;
 use crate::sessions::Sessions;
+use crate::turn::{Turn, TurnAuth};
 
 /// One connected peer's outbound channel (robot or client). Bounded: a peer this
 /// far behind is not reading its socket, so further messages to it are dropped
@@ -43,7 +44,10 @@ pub struct AppState {
     /// The token lets cleanup tell whether the entry still belongs to the socket
     /// tearing itself down, or was already replaced by a reconnect.
     pub peers: Mutex<std::collections::HashMap<String, (u64, Outbound)>>,
+    /// STUN servers, handed to every peer.
     pub ice_servers: Vec<IceServer>,
+    /// TURN relay, added to `/ice?robot=<id>` only.
+    pub turn: Option<Turn>,
     /// No inbound frame within this window on a peer socket ⇒ reap it.
     pub idle_timeout: Duration,
     /// When set, every route except /healthz requires `Authorization: Bearer <token>`.
@@ -52,13 +56,16 @@ pub struct AppState {
 
 impl AppState {
     pub fn from_env() -> Self {
-        let mut ice = vantage_protocol::signalling::default_ice();
-        if let Ok(turn_url) = std::env::var("VANTAGE_TURN_URL") {
-            ice.push(IceServer {
-                urls: vec![turn_url],
-                username: std::env::var("VANTAGE_TURN_USER").ok(),
-                credential: std::env::var("VANTAGE_TURN_PASS").ok(),
-            });
+        let turn = Turn::from_env();
+        if let Some(Turn {
+            auth: TurnAuth::Static { .. },
+            ..
+        }) = &turn
+        {
+            tracing::warn!(
+                "TURN uses long-lived VANTAGE_TURN_USER/PASS; set VANTAGE_TURN_SECRET \
+                 (coturn static-auth-secret) for credentials that expire"
+            );
         }
         let auth_token = std::env::var("VANTAGE_COORDINATOR_TOKEN")
             .ok()
@@ -73,7 +80,8 @@ impl AppState {
             registry: Mutex::new(Registry::new(Duration::from_secs(15))),
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
-            ice_servers: ice,
+            ice_servers: vantage_protocol::signalling::default_ice(),
+            turn,
             idle_timeout: PEER_IDLE_TIMEOUT,
             auth_token,
         }
@@ -87,9 +95,16 @@ impl AppState {
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
             ice_servers,
+            turn: None,
             idle_timeout,
             auth_token: None,
         }
+    }
+
+    /// Offer this TURN relay to robots.
+    pub fn with_turn(mut self, turn: Turn) -> Self {
+        self.turn = Some(turn);
+        self
     }
 
     /// Enable bearer-token auth on all routes except /healthz.
@@ -143,8 +158,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn ice_servers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.ice_servers.clone())
+#[derive(serde::Deserialize)]
+struct IceQuery {
+    robot: Option<String>,
+}
+
+/// STUN for everyone; the TURN relay only for robots (`?robot=<id>`).
+// shortcut: robots and operators share one bearer token, so `robot` is a claim,
+// not proof; minted credentials still expire. Per-role tokens would enforce it.
+async fn ice_servers(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<IceQuery>,
+) -> impl IntoResponse {
+    let mut ice = state.ice_servers.clone();
+    if let (Some(turn), Some(robot)) = (&state.turn, q.robot) {
+        ice.push(turn.ice_server(&robot, std::time::SystemTime::now()));
+    }
+    Json(ice)
 }
 
 /// Session-derived fleet statistics. Prune first so the provider count is accurate
@@ -259,6 +289,16 @@ pub async fn handle_robot(socket: WebSocket, state: Arc<AppState>) {
             }
             RobotMsg::Signal { to, signal } => {
                 relay_to(&state, &to.0, ServerMsg::Signal { from: None, signal }).await;
+            }
+            RobotMsg::CommandResult { to, result } => {
+                if let Some(robot) = my_id.clone() {
+                    relay_to(&state, &to.0, ServerMsg::CommandResult { robot, result }).await;
+                }
+            }
+            RobotMsg::Telemetry { to, info } => {
+                if let Some(robot) = my_id.clone() {
+                    relay_to(&state, &to.0, ServerMsg::Telemetry { robot, info }).await;
+                }
             }
         }
     }
@@ -375,6 +415,8 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
 
     // Each client connection is one session.
     let session = SessionId(format!("sess-{}", uuid_like()));
+    // Robots this session subscribed to over the control lane.
+    let mut lane_robots: std::collections::HashSet<RobotId> = Default::default();
     state
         .peers
         .lock()
@@ -465,11 +507,28 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
                 }
             }
             ClientMsg::DialReport(r) => record_dial(&session, &r),
+            ClientMsg::Command { robot, id, cmd } => {
+                if lane_allowed(&state, &session, &tx_out, &robot).await {
+                    // The robot sees every lane session; it is told when this one ends.
+                    lane_robots.insert(robot.clone());
+                    let from = session.clone();
+                    relay_to(&state, &robot.0, ServerMsg::Command { from, id, cmd }).await;
+                }
+            }
+            ClientMsg::SubscribeTelemetry { robot } => {
+                if lane_allowed(&state, &session, &tx_out, &robot).await {
+                    lane_robots.insert(robot.clone());
+                    let from = session.clone();
+                    relay_to(&state, &robot.0, ServerMsg::SubscribeTelemetry { from }).await;
+                }
+            }
         }
     }
 
-    // Cleanup: client disconnected -> close session, notify robot.
-    if let Some(robot) = state.sessions.lock().await.close(&session) {
+    // Cleanup: client disconnected -> close session, notify robot(s).
+    let media_robot = state.sessions.lock().await.close(&session);
+    lane_robots.extend(media_robot);
+    for robot in lane_robots {
         relay_to(
             &state,
             &robot.0,
@@ -490,6 +549,28 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
         state.peers.lock().await.remove(&session.0);
     }
     pump.abort();
+}
+
+/// The control lane needs coordinator auth (it skips the WebRTC session) and a
+/// registered robot. Tells the client why when it refuses.
+async fn lane_allowed(
+    state: &Arc<AppState>,
+    session: &SessionId,
+    out: &Outbound,
+    robot: &RobotId,
+) -> bool {
+    let refusal = if state.auth_token.is_none() {
+        Some("control lane disabled: set VANTAGE_COORDINATOR_TOKEN".to_string())
+    } else if !state.registry.lock().await.contains(robot) {
+        Some(format!("robot {robot} is not online"))
+    } else {
+        None
+    };
+    if let Some(message) = refusal {
+        send_or_drop(&session.0, out, ServerMsg::Error { message });
+        return false;
+    }
+    true
 }
 
 static SESSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

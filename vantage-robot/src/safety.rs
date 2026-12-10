@@ -131,6 +131,20 @@ impl Freshness {
         }
     }
 
+    /// Reject teleop with `seq` at or below `seq` from now on: moves sent before a
+    /// stop must not act even if they arrive after it.
+    pub fn fence(&mut self, session: &SessionId, seq: u64) {
+        let st = self
+            .sessions
+            .entry(session.clone())
+            .or_insert(SessionFreshness {
+                last_seq: 0,
+                // No delay baseline yet: the next admitted envelope sets it.
+                min_spread_ms: i128::MAX,
+            });
+        st.last_seq = st.last_seq.max(seq);
+    }
+
     pub fn forget(&mut self, session: &SessionId) {
         self.sessions.remove(session);
     }
@@ -164,6 +178,21 @@ mod tests {
         assert!(!w.is_live(&sess()));
         // Still stale on the next tick, but already reported — no duplicate.
         assert!(w.tick(t0 + Duration::from_millis(700)).is_empty());
+    }
+
+    #[test]
+    fn fence_rejects_teleop_sent_before_it() {
+        let mut f = Freshness::default();
+        assert_eq!(f.admit(&sess(), 1, 0, 10), Admit::Fresh);
+        f.fence(&sess(), 5);
+        // A move sent before the stop, arriving after it.
+        assert_eq!(f.admit(&sess(), 4, 30, 40), Admit::OutOfOrder);
+        assert_eq!(f.admit(&sess(), 6, 50, 60), Admit::Fresh);
+        // Fencing a session with no teleop yet seeds it.
+        let other = SessionId("s2".into());
+        f.fence(&other, 3);
+        assert_eq!(f.admit(&other, 2, 0, 10), Admit::OutOfOrder);
+        assert_eq!(f.admit(&other, 4, 0, 10), Admit::Fresh);
     }
 
     #[test]

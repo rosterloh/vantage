@@ -9,7 +9,7 @@ use gstreamer_video::prelude::*;
 use gstreamer_webrtc as gst_webrtc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use vantage_protocol::control::{CONTROL_LABEL, ControlEnvelope, ControlMsg};
+use vantage_protocol::control::{COMMAND_LABEL, CONTROL_LABEL, ControlEnvelope, ControlMsg};
 use vantage_protocol::signalling::{IceServer, Signal};
 
 #[derive(Debug)]
@@ -23,6 +23,9 @@ pub enum PeerEvent {
     DataMessage(Vec<u8>),
     /// Bytes received on the `control` data channel (operator→robot teleop).
     Control(Vec<u8>),
+    /// Bytes received on the `command` data channel: `ControlEnvelope`s at the
+    /// robot, `CommandResult`s at the client.
+    Command(Vec<u8>),
 }
 
 /// One decoded RGBA video frame handed to the UI.
@@ -95,6 +98,7 @@ pub struct Peer {
     /// The operator→robot `control` channel, populated when the robot's control DC
     /// arrives via `on-data-channel` (shared with that closure, hence `Arc`).
     control_channel: Arc<std::sync::Mutex<Option<gst_webrtc::WebRTCDataChannel>>>,
+    command_channel: Arc<std::sync::Mutex<Option<gst_webrtc::WebRTCDataChannel>>>,
     frames_rx: tokio::sync::Mutex<mpsc::Receiver<VideoFrame>>,
     frames_tx: mpsc::Sender<VideoFrame>,
     control_seq: std::sync::atomic::AtomicU64,
@@ -132,6 +136,7 @@ impl Peer {
             events_tx: tx.clone(),
             data_channel: Arc::new(std::sync::Mutex::new(None)),
             control_channel: Arc::new(std::sync::Mutex::new(None)),
+            command_channel: Arc::new(std::sync::Mutex::new(None)),
             frames_rx: tokio::sync::Mutex::new(frames_rx),
             frames_tx: frames_tx.clone(),
             control_seq: std::sync::atomic::AtomicU64::new(0),
@@ -145,14 +150,19 @@ impl Peer {
 
         let tx2 = tx.clone();
         let control_slot = peer.control_channel.clone();
+        let command_slot = peer.command_channel.clone();
         let data_slot = peer.data_channel.clone();
         peer.webrtcbin
             .connect("on-data-channel", false, move |vals| {
                 let dc = vals[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap();
                 // The robot creates two channels on one SCTP transport (no renegotiation);
                 // route by label — `control` is our operator→robot send channel.
-                if dc.property::<String>("label") == CONTROL_LABEL {
+                let label = dc.property::<String>("label");
+                if label == CONTROL_LABEL {
                     *control_slot.lock().unwrap() = Some(dc);
+                } else if label == COMMAND_LABEL {
+                    wire_inbound(&dc, &tx2, PeerEvent::Command);
+                    *command_slot.lock().unwrap() = Some(dc);
                 } else {
                     *data_slot.lock().unwrap() = Some(dc.clone());
                     wire_data_channel(&dc, &tx2);
@@ -242,11 +252,16 @@ impl Peer {
         Ok(())
     }
 
-    /// Send a teleop command on the operator→robot `control` channel, wrapped in a
-    /// seq+timestamp envelope so the robot can reject reordered/stale commands.
-    /// No-op (with a debug log) until the control channel has arrived and opened.
+    /// Send teleop on the unreliable `control` channel, or a command on the reliable
+    /// `command` channel (the message kind decides), wrapped in a seq+timestamp
+    /// envelope so the robot can reject reordered/stale teleop. No-op (with a debug
+    /// log) until that channel has arrived and opened.
     pub fn send_control(&self, msg: &ControlMsg) -> Result<()> {
-        if let Some(dc) = self.control_channel.lock().unwrap().as_ref() {
+        let slot = match msg {
+            ControlMsg::Teleop(_) => &self.control_channel,
+            ControlMsg::Command(_) => &self.command_channel,
+        };
+        if let Some(dc) = slot.lock().unwrap().as_ref() {
             let env = next_envelope(&self.control_seq, self.control_epoch, *msg);
             let bytes = vantage_protocol::codec::encode(&env)?;
             let glib_bytes = glib::Bytes::from(&bytes);
@@ -432,12 +447,20 @@ fn selected_candidate_types(stats: &gst::StructureRef) -> Option<(String, String
 pub(crate) fn configure_ice(webrtcbin: &gst::Element, ice_servers: &[IceServer]) {
     // Test/diagnostic toggle: force ICE onto the TURN relay so the relay path can
     // be validated on a single host (where host candidates would otherwise win).
+    let has_turn = ice_servers
+        .iter()
+        .any(|s| s.urls.iter().any(|u| u.starts_with("turn:")));
     if std::env::var("VANTAGE_FORCE_RELAY").is_ok_and(|v| v != "0" && !v.is_empty()) {
-        webrtcbin.set_property(
-            "ice-transport-policy",
-            gst_webrtc::WebRTCICETransportPolicy::Relay,
-        );
-        tracing::warn!("VANTAGE_FORCE_RELAY set — ICE restricted to relay candidates");
+        // Only robots get TURN credentials; set this on the robot to force the relay.
+        if !has_turn {
+            tracing::warn!("VANTAGE_FORCE_RELAY ignored: no TURN server (only robots get one)");
+        } else {
+            webrtcbin.set_property(
+                "ice-transport-policy",
+                gst_webrtc::WebRTCICETransportPolicy::Relay,
+            );
+            tracing::warn!("VANTAGE_FORCE_RELAY set — ICE restricted to relay candidates");
+        }
     }
 
     match crate::interfaces::from_env() {
@@ -469,13 +492,47 @@ pub(crate) fn configure_ice(webrtcbin: &gst::Element, ice_servers: &[IceServer])
                     .trim_start_matches("turn://")
                     .trim_start_matches("turn:");
                 let with_creds = match (&s.username, &s.credential) {
-                    (Some(u), Some(p)) => format!("turn://{u}:{p}@{host}"),
+                    (Some(u), Some(p)) => {
+                        format!(
+                            "turn://{}:{}@{host}",
+                            escape_userinfo(u),
+                            escape_userinfo(p)
+                        )
+                    }
                     _ => format!("turn://{host}"),
                 };
                 let _ = webrtcbin.emit_by_name::<bool>("add-turn-server", &[&with_creds]);
             }
         }
     }
+}
+
+/// Forward a data channel's inbound bytes as `event(bytes)`.
+pub(crate) fn wire_inbound(
+    dc: &gst_webrtc::WebRTCDataChannel,
+    tx: &mpsc::UnboundedSender<PeerEvent>,
+    event: fn(Vec<u8>) -> PeerEvent,
+) {
+    let tx = tx.clone();
+    dc.connect("on-message-data", false, move |vals| {
+        if let Ok(bytes) = vals[1].get::<glib::Bytes>() {
+            let _ = tx.send(event(bytes.to_vec()));
+        }
+        None
+    });
+}
+
+/// Percent-encode a TURN URI user or password; webrtcbin unescapes both. Minted
+/// credentials carry `:` (username) and base64 `/+=` (password).
+fn escape_userinfo(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Forward webrtcbin's local ICE candidates as `PeerEvent::LocalIce`. Shared by
@@ -665,6 +722,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_userinfo_is_percent_encoded() {
+        assert_eq!(
+            escape_userinfo("1700003600:robot-1"),
+            "1700003600%3Arobot-1"
+        );
+        assert_eq!(escape_userinfo("a/b+c="), "a%2Fb%2Bc%3D");
+    }
+
+    #[test]
     fn try_push_frame_drops_on_full_and_counts() {
         let (tx, mut rx) = mpsc::channel::<u32>(2);
         let dropped = std::sync::atomic::AtomicU64::new(0);
@@ -695,8 +761,8 @@ mod tests {
     fn next_envelope_stamps_strictly_increasing_seq() {
         let seq = std::sync::atomic::AtomicU64::new(0);
         let epoch = std::time::Instant::now();
-        let a = next_envelope(&seq, epoch, ControlMsg::KeepAlive);
-        let b = next_envelope(&seq, epoch, ControlMsg::KeepAlive);
+        let a = next_envelope(&seq, epoch, vantage_protocol::Teleop::KeepAlive.into());
+        let b = next_envelope(&seq, epoch, vantage_protocol::Teleop::KeepAlive.into());
         assert_eq!(a.seq, 1);
         assert_eq!(b.seq, 2);
         assert!(b.sent_ms >= a.sent_ms);

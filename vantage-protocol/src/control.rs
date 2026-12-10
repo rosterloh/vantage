@@ -1,26 +1,64 @@
 use serde::{Deserialize, Serialize};
 
-/// Label of the operator→robot control data channel, distinct from `telemetry`.
+/// Label of the operator→robot teleop data channel: unreliable, unordered.
 pub const CONTROL_LABEL: &str = "control";
+/// Label of the operator↔robot command channel: reliable, ordered. Carries
+/// `Command`s to the robot and `CommandResult`s back.
+pub const COMMAND_LABEL: &str = "command";
 
-/// Teleop command sent operator→robot over the control data channel.
-///
-/// Sent unreliable/unordered (latest-command-wins); the robot's disconnect
-/// watchdog — not retransmission — provides the safety guarantee.
+/// Continuous teleop, latest wins. Sent unreliable/unordered; the robot's
+/// disconnect watchdog, not retransmission, provides the safety guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ControlMsg {
+pub enum Teleop {
     /// Normalized teleop command; `linear` and `angular` each in [-1.0, 1.0].
     Move { linear: f32, angular: f32 },
     /// Liveness beat so the watchdog does not trip during an idle hold.
     KeepAlive,
 }
 
-/// Wire envelope for control-channel messages. `seq` strictly increases per sender
-/// so reordered/duplicated datagrams on the unordered channel can be rejected;
-/// `sent_ms` (milliseconds since the sender's arbitrary epoch) lets the robot
-/// estimate command age without synchronized clocks and drop commands too old to
-/// act on safely.
+/// A request that must be delivered and answered with a `CommandResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+    /// Hold the neutral command. Teleop the sender sent before the stop is
+    /// discarded even if it arrives afterwards.
+    Stop,
+}
+
+/// The robot's answer to a `Command`; `id` is the command envelope's `seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub id: u64,
+    pub result: Result<(), String>,
+}
+
+/// Anything an operator sends the robot. The variant picks the data channel, so
+/// a command can never go out on the unreliable teleop path.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlMsg {
+    Teleop(Teleop),
+    Command(Command),
+}
+
+impl From<Teleop> for ControlMsg {
+    fn from(t: Teleop) -> Self {
+        Self::Teleop(t)
+    }
+}
+
+impl From<Command> for ControlMsg {
+    fn from(c: Command) -> Self {
+        Self::Command(c)
+    }
+}
+
+/// Wire envelope for control and command messages. `seq` strictly increases per
+/// sender across both channels, so reordered/duplicated teleop can be rejected
+/// and a `Stop` can fence off teleop sent before it; `sent_ms` (milliseconds
+/// since the sender's arbitrary epoch) lets the robot estimate command age
+/// without synchronized clocks and drop commands too old to act on safely.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ControlEnvelope {
     pub seq: u64,
@@ -35,11 +73,13 @@ mod tests {
     #[test]
     fn control_msg_round_trips_each_variant() {
         for msg in [
-            ControlMsg::Move {
+            Teleop::Move {
                 linear: 0.5,
                 angular: -0.25,
-            },
-            ControlMsg::KeepAlive,
+            }
+            .into(),
+            Teleop::KeepAlive.into(),
+            Command::Stop.into(),
         ] {
             let bytes = crate::codec::encode(&msg).unwrap();
             assert_eq!(crate::codec::decode::<ControlMsg>(&bytes).unwrap(), msg);
@@ -51,10 +91,11 @@ mod tests {
         let env = ControlEnvelope {
             seq: 7,
             sent_ms: 1234,
-            msg: ControlMsg::Move {
+            msg: Teleop::Move {
                 linear: 0.5,
                 angular: -0.25,
-            },
+            }
+            .into(),
         };
         let bytes = crate::codec::encode(&env).unwrap();
         assert_eq!(
@@ -64,8 +105,18 @@ mod tests {
     }
 
     #[test]
+    fn command_result_round_trips() {
+        let r = CommandResult {
+            id: 3,
+            result: Err("busy".into()),
+        };
+        let bytes = crate::codec::encode(&r).unwrap();
+        assert_eq!(crate::codec::decode::<CommandResult>(&bytes).unwrap(), r);
+    }
+
+    #[test]
     fn bare_control_msg_fails_envelope_decode() {
-        let bytes = crate::codec::encode(&ControlMsg::KeepAlive).unwrap();
+        let bytes = crate::codec::encode(&ControlMsg::from(Teleop::KeepAlive)).unwrap();
         assert!(crate::codec::decode::<ControlEnvelope>(&bytes).is_err());
     }
 }

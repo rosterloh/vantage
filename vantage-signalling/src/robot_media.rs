@@ -17,9 +17,15 @@ use vantage_protocol::SessionId;
 use vantage_protocol::signalling::{IceServer, Signal};
 
 use crate::peer::{
-    PeerEvent, RawFrame, configure_ice, create_offer, parse_sdp, wire_data_channel, wire_local_ice,
+    PeerEvent, RawFrame, configure_ice, create_offer, parse_sdp, wire_data_channel, wire_inbound,
+    wire_local_ice,
 };
 use crate::tunnel::{self, SshTunnelConfig};
+
+/// Each live consumer's latest GCC estimate (bit/s, 0 = none yet). The shared
+/// encoder runs at the lowest, so no consumer's link is overdriven (#68).
+type Estimates =
+    std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicU32>>>>;
 
 /// Live SSH tunnel tasks for one consumer; aborted when the consumer is removed.
 type Tunnels = std::sync::Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>;
@@ -36,7 +42,9 @@ pub struct RobotMedia {
     valve: gst::Element,
     /// Connected consumers; the lock also orders valve open/close with the count.
     viewers: std::sync::Mutex<usize>,
-    ice_servers: Vec<IceServer>,
+    estimates: Estimates,
+    /// Swapped by the robot's credential refresher; each new consumer reads the latest.
+    ice_servers: std::sync::Mutex<Vec<IceServer>>,
     raw_frames_rx: tokio::sync::Mutex<mpsc::Receiver<RawFrame>>,
     /// SSH tunnels; `None` (the default) closes every operator-created channel.
     ssh: Option<SshTunnelConfig>,
@@ -147,10 +155,17 @@ impl RobotMedia {
             enc,
             valve,
             viewers: std::sync::Mutex::new(0),
-            ice_servers: ice_servers.to_vec(),
+            estimates: Estimates::default(),
+            ice_servers: std::sync::Mutex::new(ice_servers.to_vec()),
             raw_frames_rx: tokio::sync::Mutex::new(raw_frames_rx),
             ssh: None,
         })
+    }
+
+    /// Replace the ICE servers (e.g. refreshed TURN credentials) for consumers added
+    /// from now on; live sessions keep the ones they were built with.
+    pub fn set_ice_servers(&self, ice_servers: Vec<IceServer>) {
+        *self.ice_servers.lock().unwrap() = ice_servers;
     }
 
     /// Accept operator-created `ssh` channels and bridge each to `cfg.target`.
@@ -192,7 +207,7 @@ impl RobotMedia {
             .property("bundle-policy", gst_webrtc::WebRTCBundlePolicy::MaxBundle)
             .build()
             .context("webrtcbin missing — install gst-plugins-bad")?;
-        configure_ice(&webrtcbin, &self.ice_servers);
+        configure_ice(&webrtcbin, &self.ice_servers.lock().unwrap());
         wire_local_ice(&webrtcbin, &tx);
         let queue = gst::ElementFactory::make("queue")
             .property_from_str("leaky", "downstream")
@@ -216,21 +231,18 @@ impl RobotMedia {
         );
 
         // transport-cc adaptive bitrate: attach rtpgccbwe as an aux sender so
-        // the encoder bitrate tracks the GCC estimate.
+        // the encoder bitrate tracks the lowest GCC estimate across consumers.
         //
         // GUARD: check for factory availability BEFORE connecting the signal.
         // request-aux-sender REQUIRES a non-None GstElement return; returning None
         // panics in GLib's closure marshaller. So we only connect when the factory
         // is confirmed present. On this host rtpgccbwe is absent → log once, skip.
         let gcc_bps = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        self.estimates.lock().unwrap().push(gcc_bps.clone());
         if gst::ElementFactory::find("rtpgccbwe").is_some() {
             let enc_weak = self.enc.downgrade();
             let gcc_bps = gcc_bps.clone();
-            let unit = self
-                .enc
-                .factory()
-                .map(|f| crate::encoder::bitrate_unit(f.name().as_str()))
-                .unwrap_or(crate::encoder::BitrateUnit::Kbps);
+            let estimates = self.estimates.clone();
             webrtcbin.connect("request-aux-sender", false, move |_vals| {
                 let gcc = match gst::ElementFactory::make("rtpgccbwe").build() {
                     Ok(g) => g,
@@ -249,21 +261,13 @@ impl RobotMedia {
                 };
                 let enc_weak = enc_weak.clone();
                 let gcc_bps = gcc_bps.clone();
+                let estimates = estimates.clone();
                 gcc.connect("notify::estimated-bitrate", false, move |args| {
                     let gcc_el = args[0].get::<gst::Element>().ok()?;
                     let bps: u32 = gcc_el.property("estimated-bitrate");
                     gcc_bps.store(bps, std::sync::atomic::Ordering::Relaxed);
-                    // Clamp to 300–2500 kbit/s, then scale to the encoder's unit.
-                    let kbps = (bps / 1000).clamp(300, 2500);
-                    let value = match unit {
-                        crate::encoder::BitrateUnit::Kbps => kbps,
-                        crate::encoder::BitrateUnit::Bps => kbps.saturating_mul(1000),
-                    };
                     if let Some(enc) = enc_weak.upgrade() {
-                        enc.set_property("bitrate", value);
-                        tracing::debug!(
-                            "adaptive bitrate: {value} ({unit:?}) from estimate {bps} bit/s"
-                        );
+                        apply_lowest_estimate(&enc, &estimates);
                     }
                     None
                 });
@@ -299,7 +303,21 @@ impl RobotMedia {
             .context("create-data-channel(control) returned no value")?
             .get::<gst_webrtc::WebRTCDataChannel>()
             .context("create-data-channel(control) returned null")?;
-        wire_control_channel(&control_dc, &tx);
+        wire_inbound(&control_dc, &tx, PeerEvent::Control);
+
+        // Reliable, ordered command channel (#70): commands in, results out.
+        let command_dc = webrtcbin
+            .emit_by_name_with_values(
+                "create-data-channel",
+                &[
+                    vantage_protocol::COMMAND_LABEL.to_value(),
+                    None::<gst::Structure>.to_value(),
+                ],
+            )
+            .context("create-data-channel(command) returned no value")?
+            .get::<gst_webrtc::WebRTCDataChannel>()
+            .context("create-data-channel(command) returned null")?;
+        wire_inbound(&command_dc, &tx, PeerEvent::Command);
 
         // Operator-created channels (SSH tunnels) arrive here; anything else is closed.
         let tunnels = Tunnels::default();
@@ -352,6 +370,7 @@ impl RobotMedia {
             queue,
             rtptee_pad,
             data_channel: std::sync::Mutex::new(Some(dc)),
+            command_channel: command_dc,
             forwarder,
             tunnels,
             gcc_bps,
@@ -376,10 +395,17 @@ impl RobotMedia {
             rtptee_pad,
             forwarder,
             tunnels,
+            gcc_bps,
             ..
         } = consumer;
         tracing::info!("removing consumer {session}");
         self.set_viewers(|n| n.saturating_sub(1));
+        // Its estimate no longer holds the encoder down.
+        self.estimates
+            .lock()
+            .unwrap()
+            .retain(|e| !std::sync::Arc::ptr_eq(e, &gcc_bps));
+        apply_lowest_estimate(&self.enc, &self.estimates);
         forwarder.abort();
         // Drop every SSH connection riding on this session.
         tunnels.lock().unwrap().abort_all();
@@ -429,6 +455,36 @@ impl RobotMedia {
     }
 }
 
+/// Set the shared encoder's bitrate from the lowest live GCC estimate. No-op
+/// until some consumer has an estimate.
+fn apply_lowest_estimate(enc: &gst::Element, estimates: &Estimates) {
+    let lowest = lowest_estimate(
+        estimates
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.load(std::sync::atomic::Ordering::Relaxed)),
+    );
+    let Some(bps) = lowest else { return };
+    let unit = enc
+        .factory()
+        .map(|f| crate::encoder::bitrate_unit(f.name().as_str()))
+        .unwrap_or(crate::encoder::BitrateUnit::Kbps);
+    // Clamp to 300–2500 kbit/s, then scale to the encoder's unit.
+    let kbps = (bps / 1000).clamp(300, 2500);
+    let value = match unit {
+        crate::encoder::BitrateUnit::Kbps => kbps,
+        crate::encoder::BitrateUnit::Bps => kbps.saturating_mul(1000),
+    };
+    enc.set_property("bitrate", value);
+    tracing::debug!("adaptive bitrate: {value} ({unit:?}) from lowest estimate {bps} bit/s");
+}
+
+/// Lowest non-zero estimate; 0 means that consumer has none yet.
+fn lowest_estimate(estimates: impl Iterator<Item = u32>) -> Option<u32> {
+    estimates.filter(|&b| b > 0).min()
+}
+
 /// Monotonic suffix for consumer element names (see `add_consumer`).
 fn next_consumer_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -444,6 +500,7 @@ pub struct Consumer {
     queue: gst::Element,
     rtptee_pad: gst::Pad,
     data_channel: std::sync::Mutex<Option<gst_webrtc::WebRTCDataChannel>>,
+    command_channel: gst_webrtc::WebRTCDataChannel,
     forwarder: tokio::task::JoinHandle<()>,
     tunnels: Tunnels,
     gcc_bps: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -457,18 +514,6 @@ fn control_dc_options() -> gst::Structure {
         .field("ordered", false)
         .field("max-retransmits", 0i32)
         .build()
-}
-
-/// Forward inbound `control`-channel bytes as `PeerEvent::Control`. The robot both
-/// creates and receives on this channel (DCEP channels are bidirectional).
-fn wire_control_channel(dc: &gst_webrtc::WebRTCDataChannel, tx: &mpsc::UnboundedSender<PeerEvent>) {
-    let tx = tx.clone();
-    dc.connect("on-message-data", false, move |vals| {
-        if let Ok(bytes) = vals[1].get::<glib::Bytes>() {
-            let _ = tx.send(PeerEvent::Control(bytes.to_vec()));
-        }
-        None
-    });
 }
 
 /// Handle channels the operator creates on this session. Only reliable, ordered
@@ -581,6 +626,14 @@ impl Consumer {
     /// Latest GCC bandwidth estimate in bit/s; `None` without `rtpgccbwe`.
     pub fn estimated_bitrate(&self) -> Option<u32> {
         Some(self.gcc_bps.load(std::sync::atomic::Ordering::Relaxed)).filter(|&b| b > 0)
+    }
+
+    /// Answer a command on the reliable `command` channel.
+    pub fn send_command_result(&self, result: &vantage_protocol::CommandResult) -> Result<()> {
+        let bytes = vantage_protocol::codec::encode(result)?;
+        self.command_channel
+            .emit_by_name::<()>("send-data", &[&glib::Bytes::from(&bytes)]);
+        Ok(())
     }
 
     /// Send bytes on the telemetry data channel.
@@ -843,6 +896,16 @@ mod tests {
             encoder_buffers(&media, window).await,
             0,
             "encodes after last viewer left"
+        );
+    }
+
+    #[test]
+    fn lowest_estimate_ignores_consumers_without_one() {
+        assert_eq!(lowest_estimate([].into_iter()), None);
+        assert_eq!(lowest_estimate([0, 0].into_iter()), None);
+        assert_eq!(
+            lowest_estimate([2_500_000, 0, 600_000].into_iter()),
+            Some(600_000)
         );
     }
 

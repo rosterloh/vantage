@@ -18,7 +18,6 @@ use vantage_signalling::peer::PeerEvent;
 use vantage_signalling::robot_media::RobotMedia;
 use vantage_signalling::ws::PeerWs;
 
-use crate::safety::{Admit, Freshness, Watchdog};
 use crate::telemetry::Sampler;
 
 /// Bind the direct signalling listener on an ephemeral port and spawn its accept
@@ -110,10 +109,8 @@ async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStr
 
     // Creating the consumer builds the offer and both data channels immediately.
     let consumer = media.add_consumer(session.clone(), events_tx)?;
-    let mut watchdog = Watchdog::default();
-    watchdog.arm(session.clone(), Instant::now());
-    let mut freshness = Freshness::default();
-    let control_epoch = Instant::now();
+    let mut control = crate::control::Control::default();
+    control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
     let mut sampler = Sampler::new();
     let metrics = crate::metrics::RobotMetrics::new();
@@ -138,24 +135,10 @@ async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStr
                         }
                     }
                     Some((_, PeerEvent::DataChannelOpen)) => { dc_open = true; }
-                    Some((s, PeerEvent::Control(bytes))) => {
-                        match vantage_protocol::codec::decode::<vantage_protocol::ControlEnvelope>(&bytes) {
-                            Ok(env) => {
-                                let arrival_ms = control_epoch.elapsed().as_millis() as u64;
-                                match freshness.admit(&s, env.seq, env.sent_ms, arrival_ms) {
-                                    Admit::Fresh => {
-                                        watchdog.feed(&s, Instant::now());
-                                        if watchdog.is_live(&s) {
-                                            crate::act_on_control(&s, env.msg);
-                                        }
-                                    }
-                                    verdict => tracing::warn!(
-                                        "dropping control from {s}: {verdict:?} (seq {})",
-                                        env.seq
-                                    ),
-                                }
-                            }
-                            Err(e) => tracing::warn!("bad control message from {s}: {e}"),
+                    Some((s, PeerEvent::Control(bytes))) => control.on_teleop(&s, &bytes),
+                    Some((s, PeerEvent::Command(bytes))) => {
+                        if let Some(result) = control.on_command(&s, &bytes) {
+                            consumer.send_command_result(&result)?;
                         }
                     }
                     Some((_, PeerEvent::DataMessage(_))) => {}
@@ -163,7 +146,7 @@ async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStr
                 }
             }
             _ = watchdog_tick.tick() => {
-                for (s, reason) in watchdog.tick(Instant::now()) {
+                for (s, reason) in control.watchdog.tick(Instant::now()) {
                     tracing::warn!("safe-state entered: {s} ({reason})");
                 }
             }
@@ -178,7 +161,7 @@ async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStr
     }
 
     pump.abort();
-    watchdog.disarm(&session);
+    control.watchdog.disarm(&session);
     media.remove_consumer(consumer);
     tracing::warn!("safe-state entered: {session} (disconnect)");
     Ok(())
