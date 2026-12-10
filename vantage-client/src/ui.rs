@@ -4,8 +4,8 @@ use slint::{
     ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, SharedString, StyledText, Weak,
 };
 use tokio::sync::mpsc;
-use vantage_protocol::ControlMsg;
 use vantage_protocol::telemetry::DeviceInfo;
+use vantage_protocol::{CommandKind, ControlMsg, OperatorMsg};
 use vantage_signalling::peer::VideoFrame;
 
 use crate::session::UiSink;
@@ -26,15 +26,21 @@ fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
 }
 
 /// Wire keyboard teleop input and a 100 ms keepalive onto the control channel.
-/// A key press sends a directional Move; release sends a neutral stop; the
-/// keepalive beat keeps the robot watchdog armed during an idle hold.
-pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<ControlMsg>) {
+/// A key press sends a directional Move; release sends a neutral Move; Space sends
+/// a reliable Stop command; the keepalive beat keeps the robot watchdog armed
+/// during an idle hold.
+pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<OperatorMsg>) {
     {
         let tx = control_tx.clone();
         let weak = ui.as_weak();
         ui.on_key_pressed_text(move |text| {
-            if let Some((msg, label)) = key_to_move(&text) {
-                let _ = tx.send(msg);
+            if text == " " {
+                let _ = tx.send(OperatorMsg::Command(CommandKind::Stop));
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_drive_text("■ stop".into());
+                }
+            } else if let Some((msg, label)) = key_to_move(&text) {
+                let _ = tx.send(OperatorMsg::Teleop(msg));
                 if let Some(ui) = weak.upgrade() {
                     ui.set_drive_text(label.into());
                 }
@@ -45,10 +51,10 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         let tx = control_tx.clone();
         let weak = ui.as_weak();
         ui.on_key_released_text(move |_| {
-            let _ = tx.send(ControlMsg::Move {
+            let _ = tx.send(OperatorMsg::Teleop(ControlMsg::Move {
                 linear: 0.0,
                 angular: 0.0,
-            });
+            }));
             if let Some(ui) = weak.upgrade() {
                 ui.set_drive_text("idle".into());
             }
@@ -61,7 +67,7 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(100),
         move || {
-            let _ = control_tx.send(ControlMsg::KeepAlive);
+            let _ = control_tx.send(OperatorMsg::Teleop(ControlMsg::KeepAlive));
         },
     );
 }

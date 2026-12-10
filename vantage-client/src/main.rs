@@ -10,15 +10,15 @@ use session::{UiSink, run_session};
 use slint::ComponentHandle;
 use tokio::sync::mpsc;
 use ui::{AppWindow, SlintSink};
-use vantage_protocol::ControlMsg;
 use vantage_protocol::telemetry::DeviceInfo;
+use vantage_protocol::{ControlMsg, OperatorMsg};
 use vantage_signalling::peer::VideoFrame;
 
 fn coordinator_url() -> String {
     std::env::var("VANTAGE_COORDINATOR").unwrap_or_else(|_| "ws://localhost:8080".into())
 }
 
-fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<ControlMsg>) {
+fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<OperatorMsg>) {
     let coord = coordinator_url();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -36,7 +36,7 @@ fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<Cont
 ///   VANTAGE_CONTROL=move|keepalive  — what to send every 100ms (default: nothing)
 ///   VANTAGE_CONTROL_STOP_MS=<n>     — stop sending after n ms (simulate staleness
 ///                                     while staying connected)
-async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
+async fn headless_control(control_tx: mpsc::UnboundedSender<OperatorMsg>) {
     let kind = match std::env::var("VANTAGE_CONTROL") {
         Ok(k) if k == "move" || k == "keepalive" => k,
         _ => return, // no control input in this run
@@ -60,7 +60,7 @@ async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
         } else {
             ControlMsg::KeepAlive
         };
-        if control_tx.send(msg).is_err() {
+        if control_tx.send(OperatorMsg::Teleop(msg)).is_err() {
             return;
         }
         elapsed += 100;
@@ -89,7 +89,7 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
 
-    let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (control_tx, control_rx) = mpsc::unbounded_channel::<OperatorMsg>();
 
     // Headless mode for display-less verification (CI / sandboxes).
     if std::env::var("VANTAGE_HEADLESS").is_ok_and(|v| v != "0" && !v.is_empty()) {

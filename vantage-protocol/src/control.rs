@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 /// Label of the operator→robot control data channel, distinct from `telemetry`.
 pub const CONTROL_LABEL: &str = "control";
 
+/// Label of the reliable, ordered channel carrying `Command`s and their results.
+pub const COMMAND_LABEL: &str = "command";
+
 /// Teleop command sent operator→robot over the control data channel.
 ///
 /// Sent unreliable/unordered (latest-command-wins); the robot's disconnect
@@ -14,6 +17,41 @@ pub enum ControlMsg {
     Move { linear: f32, angular: f32 },
     /// Liveness beat so the watchdog does not trip during an idle hold.
     KeepAlive,
+}
+
+/// A one-shot operator command. Unlike teleop it must arrive and gets a reply, so
+/// it travels on the reliable `command` channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandKind {
+    /// Halt teleop now. A `Move` sent before the stop that arrives after it is ignored.
+    Stop,
+}
+
+/// Wire form of a command. `id` pairs it with its `CommandResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    pub id: u64,
+    /// The sender's last teleop `seq` when it sent this: teleop at or below it is
+    /// older than the command. 0 for senders without teleop.
+    #[serde(default)]
+    pub teleop_seq: u64,
+    pub kind: CommandKind,
+}
+
+/// The robot's reply to `Command { id, .. }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub id: u64,
+    pub result: Result<(), String>,
+}
+
+/// Everything an operator sends. The kind decides the channel: teleop goes
+/// unreliable (latest wins), commands go reliable with a reply.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OperatorMsg {
+    Teleop(ControlMsg),
+    Command(CommandKind),
 }
 
 /// Wire envelope for control-channel messages. `seq` strictly increases per sender
@@ -61,6 +99,22 @@ mod tests {
             crate::codec::decode::<ControlEnvelope>(&bytes).unwrap(),
             env
         );
+    }
+
+    #[test]
+    fn command_and_result_round_trip() {
+        let cmd = Command {
+            id: 3,
+            teleop_seq: 41,
+            kind: CommandKind::Stop,
+        };
+        let bytes = crate::codec::encode(&cmd).unwrap();
+        assert_eq!(crate::codec::decode::<Command>(&bytes).unwrap(), cmd);
+        for result in [Ok(()), Err("busy".to_string())] {
+            let r = CommandResult { id: 3, result };
+            let bytes = crate::codec::encode(&r).unwrap();
+            assert_eq!(crate::codec::decode::<CommandResult>(&bytes).unwrap(), r);
+        }
     }
 
     #[test]

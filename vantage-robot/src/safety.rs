@@ -66,6 +66,13 @@ impl Watchdog {
             .collect()
     }
 
+    /// Drop every watched session into the safe state now (a `Stop`). Each stays
+    /// stopped until its next fresh teleop command.
+    pub fn trip_all(&mut self) -> Vec<SessionId> {
+        self.tripped.iter_mut().for_each(|(_, t)| *t = true);
+        self.tripped.keys().cloned().collect()
+    }
+
     /// Whether commands for this session may currently be acted on. False for an
     /// unknown (unarmed) or a tripped session.
     pub fn is_live(&self, session: &SessionId) -> bool {
@@ -131,6 +138,20 @@ impl Freshness {
         }
     }
 
+    /// Reject this session's teleop at or below `seq`: it was sent before a command
+    /// that has already been handled.
+    pub fn fence(&mut self, session: &SessionId, seq: u64) {
+        let st = self
+            .sessions
+            .entry(session.clone())
+            .or_insert(SessionFreshness {
+                last_seq: 0,
+                // No baseline yet: the next admitted envelope seeds it.
+                min_spread_ms: i128::MAX,
+            });
+        st.last_seq = st.last_seq.max(seq);
+    }
+
     pub fn forget(&mut self, session: &SessionId) {
         self.sessions.remove(session);
     }
@@ -178,6 +199,19 @@ mod tests {
         w.feed(&sess(), t0 + Duration::from_millis(650));
         assert!(w.is_live(&sess()));
         assert!(w.tick(t0 + Duration::from_millis(700)).is_empty());
+    }
+
+    #[test]
+    fn trip_all_stops_every_session_until_fed() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::default();
+        w.arm(sess(), t0);
+        w.arm(SessionId("s2".into()), t0);
+        assert_eq!(w.trip_all().len(), 2);
+        assert!(!w.is_live(&sess()));
+        w.feed(&sess(), t0);
+        assert!(w.is_live(&sess()));
+        assert!(!w.is_live(&SessionId("s2".into())));
     }
 
     #[test]
@@ -244,6 +278,20 @@ mod freshness_tests {
         f.admit(&sess(), 1, 0, 10);
         assert_eq!(f.admit(&sess(), 2, 100, 700), Admit::Stale);
         assert_eq!(f.admit(&sess(), 3, 700, 715), Admit::Fresh);
+    }
+
+    #[test]
+    fn fence_rejects_teleop_sent_before_it() {
+        let mut f = Freshness::default();
+        f.admit(&sess(), 1, 0, 10);
+        f.fence(&sess(), 5);
+        assert_eq!(f.admit(&sess(), 4, 300, 310), Admit::OutOfOrder);
+        assert_eq!(f.admit(&sess(), 6, 400, 410), Admit::Fresh);
+        // A fence before any teleop leaves the first later envelope fresh.
+        let other = SessionId("new".into());
+        f.fence(&other, 3);
+        assert_eq!(f.admit(&other, 3, 0, 10), Admit::OutOfOrder);
+        assert_eq!(f.admit(&other, 4, 0, 10), Admit::Fresh);
     }
 
     #[test]

@@ -158,6 +158,15 @@ async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStr
                             Err(e) => tracing::warn!("bad control message from {s}: {e}"),
                         }
                     }
+                    Some((s, PeerEvent::Command(bytes))) => {
+                        match vantage_protocol::codec::decode::<vantage_protocol::Command>(&bytes) {
+                            Ok(cmd) => {
+                                let r = crate::commands::dispatch(&s, &cmd, &mut watchdog, &mut freshness);
+                                consumer.send_command_result(&r)?;
+                            }
+                            Err(e) => tracing::warn!("bad command from {s}: {e}"),
+                        }
+                    }
                     Some((_, PeerEvent::DataMessage(_))) => {}
                     None => {}
                 }

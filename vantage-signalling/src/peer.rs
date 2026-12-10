@@ -9,7 +9,9 @@ use gstreamer_video::prelude::*;
 use gstreamer_webrtc as gst_webrtc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use vantage_protocol::control::{CONTROL_LABEL, ControlEnvelope, ControlMsg};
+use vantage_protocol::control::{
+    COMMAND_LABEL, CONTROL_LABEL, Command, ControlEnvelope, ControlMsg, OperatorMsg,
+};
 use vantage_protocol::signalling::{IceServer, Signal};
 
 #[derive(Debug)]
@@ -23,6 +25,9 @@ pub enum PeerEvent {
     DataMessage(Vec<u8>),
     /// Bytes received on the `control` data channel (operator→robot teleop).
     Control(Vec<u8>),
+    /// Bytes received on the reliable `command` channel: a `Command` at the robot,
+    /// a `CommandResult` at the operator.
+    Command(Vec<u8>),
 }
 
 /// One decoded RGBA video frame handed to the UI.
@@ -95,10 +100,13 @@ pub struct Peer {
     /// The operator→robot `control` channel, populated when the robot's control DC
     /// arrives via `on-data-channel` (shared with that closure, hence `Arc`).
     control_channel: Arc<std::sync::Mutex<Option<gst_webrtc::WebRTCDataChannel>>>,
+    /// The reliable `command` channel, populated like `control_channel`.
+    command_channel: Arc<std::sync::Mutex<Option<gst_webrtc::WebRTCDataChannel>>>,
     frames_rx: tokio::sync::Mutex<mpsc::Receiver<VideoFrame>>,
     frames_tx: mpsc::Sender<VideoFrame>,
     control_seq: std::sync::atomic::AtomicU64,
     control_epoch: std::time::Instant,
+    command_id: std::sync::atomic::AtomicU64,
     marks: Marks,
 }
 
@@ -132,10 +140,12 @@ impl Peer {
             events_tx: tx.clone(),
             data_channel: Arc::new(std::sync::Mutex::new(None)),
             control_channel: Arc::new(std::sync::Mutex::new(None)),
+            command_channel: Arc::new(std::sync::Mutex::new(None)),
             frames_rx: tokio::sync::Mutex::new(frames_rx),
             frames_tx: frames_tx.clone(),
             control_seq: std::sync::atomic::AtomicU64::new(0),
             control_epoch: std::time::Instant::now(),
+            command_id: std::sync::atomic::AtomicU64::new(0),
             marks,
         };
 
@@ -145,14 +155,19 @@ impl Peer {
 
         let tx2 = tx.clone();
         let control_slot = peer.control_channel.clone();
+        let command_slot = peer.command_channel.clone();
         let data_slot = peer.data_channel.clone();
         peer.webrtcbin
             .connect("on-data-channel", false, move |vals| {
                 let dc = vals[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap();
                 // The robot creates two channels on one SCTP transport (no renegotiation);
                 // route by label — `control` is our operator→robot send channel.
-                if dc.property::<String>("label") == CONTROL_LABEL {
+                let label = dc.property::<String>("label");
+                if label == CONTROL_LABEL {
                     *control_slot.lock().unwrap() = Some(dc);
+                } else if label == COMMAND_LABEL {
+                    wire_inbound(&dc, &tx2, PeerEvent::Command);
+                    *command_slot.lock().unwrap() = Some(dc);
                 } else {
                     *data_slot.lock().unwrap() = Some(dc.clone());
                     wire_data_channel(&dc, &tx2);
@@ -242,19 +257,38 @@ impl Peer {
         Ok(())
     }
 
-    /// Send a teleop command on the operator→robot `control` channel, wrapped in a
-    /// seq+timestamp envelope so the robot can reject reordered/stale commands.
-    /// No-op (with a debug log) until the control channel has arrived and opened.
-    pub fn send_control(&self, msg: &ControlMsg) -> Result<()> {
-        if let Some(dc) = self.control_channel.lock().unwrap().as_ref() {
-            let env = next_envelope(&self.control_seq, self.control_epoch, *msg);
-            let bytes = vantage_protocol::codec::encode(&env)?;
-            let glib_bytes = glib::Bytes::from(&bytes);
-            dc.emit_by_name::<()>("send-data", &[&glib_bytes]);
-        } else {
-            tracing::debug!("control channel not open yet; dropping {msg:?}");
-        }
-        Ok(())
+    /// Send an operator message on the channel its kind requires. Teleop goes on the
+    /// unreliable `control` channel in a seq+timestamp envelope so the robot can
+    /// reject reordered/stale commands; a command goes on the reliable `command`
+    /// channel and returns its id, which the robot's `CommandResult` echoes.
+    /// No-op (with a debug log) until the channel has arrived.
+    pub fn send(&self, msg: &OperatorMsg) -> Result<Option<u64>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (slot, bytes, id) = match *msg {
+            OperatorMsg::Teleop(m) => {
+                let env = next_envelope(&self.control_seq, self.control_epoch, m);
+                (
+                    &self.control_channel,
+                    vantage_protocol::codec::encode(&env)?,
+                    None,
+                )
+            }
+            OperatorMsg::Command(kind) => {
+                let cmd = Command {
+                    id: self.command_id.fetch_add(1, Relaxed) + 1,
+                    teleop_seq: self.control_seq.load(Relaxed),
+                    kind,
+                };
+                let bytes = vantage_protocol::codec::encode(&cmd)?;
+                (&self.command_channel, bytes, Some(cmd.id))
+            }
+        };
+        let Some(dc) = slot.lock().unwrap().clone() else {
+            tracing::debug!("channel not open yet; dropping {msg:?}");
+            return Ok(None);
+        };
+        dc.emit_by_name::<()>("send-data", &[&glib::Bytes::from(&bytes)]);
+        Ok(id)
     }
 
     /// Open an SSH tunnel channel to the robot and return it as a byte stream. Call
@@ -505,6 +539,21 @@ pub(crate) fn wire_local_ice(webrtcbin: &gst::Element, tx: &mpsc::UnboundedSende
             candidate,
             sdp_mline_index: mlineindex,
         }));
+        None
+    });
+}
+
+/// Forward a channel's inbound bytes as `wrap(bytes)`.
+pub(crate) fn wire_inbound(
+    dc: &gst_webrtc::WebRTCDataChannel,
+    tx: &mpsc::UnboundedSender<PeerEvent>,
+    wrap: fn(Vec<u8>) -> PeerEvent,
+) {
+    let tx = tx.clone();
+    dc.connect("on-message-data", false, move |vals| {
+        if let Ok(bytes) = vals[1].get::<glib::Bytes>() {
+            let _ = tx.send(wrap(bytes.to_vec()));
+        }
         None
     });
 }

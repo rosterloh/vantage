@@ -1,3 +1,4 @@
+mod commands;
 mod discovery;
 mod metrics;
 mod safety;
@@ -258,6 +259,19 @@ async fn main() -> Result<()> {
                         dc_open.insert(s);
                     }
                     Some((_, PeerEvent::DataMessage(_))) => { /* telemetry is robot->client only */ }
+                    Some((s, PeerEvent::Command(bytes))) => {
+                        match codec::decode::<vantage_protocol::Command>(&bytes) {
+                            Ok(cmd) => {
+                                let r = commands::dispatch(&s, &cmd, &mut watchdog, &mut freshness);
+                                if let Some(c) = consumers.get(&s)
+                                    && let Err(e) = c.send_command_result(&r)
+                                {
+                                    tracing::warn!("command result send failed for {s}: {e}");
+                                }
+                            }
+                            Err(e) => tracing::warn!("bad command from {s}: {e}"),
+                        }
+                    }
                     Some((s, PeerEvent::Control(bytes))) => {
                         match codec::decode::<vantage_protocol::ControlEnvelope>(&bytes) {
                             Ok(env) => {

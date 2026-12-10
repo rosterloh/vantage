@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use vantage_protocol::ControlMsg;
 use vantage_protocol::codec;
 use vantage_protocol::signalling::{
     ClientMsg, DialReport, DialStage, DialTimings, IceServer, ServerMsg, Signal, default_ice,
 };
 use vantage_protocol::telemetry::DeviceInfo;
+use vantage_protocol::{CommandResult, OperatorMsg};
 use vantage_signalling::peer::{Peer, PeerEvent, VideoFrame};
 use vantage_signalling::ws::{CoordinatorWs, CoordinatorWsRx, CoordinatorWsTx};
 
@@ -51,7 +51,7 @@ struct Link {
 pub async fn run_session(
     coord: String,
     ui: Arc<dyn UiSink>,
-    control_rx: mpsc::UnboundedReceiver<ControlMsg>,
+    control_rx: mpsc::UnboundedReceiver<OperatorMsg>,
 ) -> Result<()> {
     let token = std::env::var("VANTAGE_COORDINATOR_TOKEN")
         .ok()
@@ -346,7 +346,7 @@ async fn run_answer_loop(
     mut tx: CoordinatorWsTx,
     mut rx: CoordinatorWsRx,
     ui: Arc<dyn UiSink>,
-    mut control_rx: mpsc::UnboundedReceiver<ControlMsg>,
+    mut control_rx: mpsc::UnboundedReceiver<OperatorMsg>,
 ) -> Result<()> {
     // Metric instruments — no-ops until a global meter provider is installed.
     let meter = vantage_observability::opentelemetry::global::meter("vantage-client");
@@ -407,6 +407,14 @@ async fn run_answer_loop(
                     }
                     // Control is client->robot only; nothing arrives here.
                     Some(PeerEvent::Control(_)) => {}
+                    Some(PeerEvent::Command(bytes)) => match codec::decode::<CommandResult>(&bytes) {
+                        Ok(CommandResult { id, result: Ok(()) }) => tracing::info!("command {id} done"),
+                        Ok(CommandResult { id, result: Err(e) }) => {
+                            ui.status(&format!("command failed: {e}"));
+                            tracing::warn!("command {id} failed: {e}");
+                        }
+                        Err(e) => tracing::warn!("bad command result: {e}"),
+                    },
                     None => {}
                 }
             }
@@ -414,7 +422,7 @@ async fn run_answer_loop(
             cmd = control_rx.recv(), if !control_closed => {
                 match cmd {
                     Some(msg) => {
-                        if let Err(e) = peer.send_control(&msg) {
+                        if let Err(e) = peer.send(&msg) {
                             tracing::warn!("control send failed: {e}");
                         }
                     }

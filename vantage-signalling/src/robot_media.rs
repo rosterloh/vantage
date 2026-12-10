@@ -17,7 +17,8 @@ use vantage_protocol::SessionId;
 use vantage_protocol::signalling::{IceServer, Signal};
 
 use crate::peer::{
-    PeerEvent, RawFrame, configure_ice, create_offer, parse_sdp, wire_data_channel, wire_local_ice,
+    PeerEvent, RawFrame, configure_ice, create_offer, parse_sdp, wire_data_channel, wire_inbound,
+    wire_local_ice,
 };
 use crate::tunnel::{self, SshTunnelConfig};
 
@@ -301,7 +302,22 @@ impl RobotMedia {
             .context("create-data-channel(control) returned no value")?
             .get::<gst_webrtc::WebRTCDataChannel>()
             .context("create-data-channel(control) returned null")?;
-        wire_control_channel(&control_dc, &tx);
+        // The robot both creates and receives on this channel (DCEP is bidirectional).
+        wire_inbound(&control_dc, &tx, PeerEvent::Control);
+
+        // Reliable, ordered channel for commands that must arrive and get a reply.
+        let command_dc = webrtcbin
+            .emit_by_name_with_values(
+                "create-data-channel",
+                &[
+                    vantage_protocol::COMMAND_LABEL.to_value(),
+                    None::<gst::Structure>.to_value(),
+                ],
+            )
+            .context("create-data-channel(command) returned no value")?
+            .get::<gst_webrtc::WebRTCDataChannel>()
+            .context("create-data-channel(command) returned null")?;
+        wire_inbound(&command_dc, &tx, PeerEvent::Command);
 
         // Operator-created channels (SSH tunnels) arrive here; anything else is closed.
         let tunnels = Tunnels::default();
@@ -354,6 +370,7 @@ impl RobotMedia {
             queue,
             rtptee_pad,
             data_channel: std::sync::Mutex::new(Some(dc)),
+            command_channel: command_dc,
             forwarder,
             tunnels,
             gcc_bps,
@@ -484,6 +501,7 @@ pub struct Consumer {
     queue: gst::Element,
     rtptee_pad: gst::Pad,
     data_channel: std::sync::Mutex<Option<gst_webrtc::WebRTCDataChannel>>,
+    command_channel: gst_webrtc::WebRTCDataChannel,
     forwarder: tokio::task::JoinHandle<()>,
     tunnels: Tunnels,
     gcc_bps: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -497,18 +515,6 @@ fn control_dc_options() -> gst::Structure {
         .field("ordered", false)
         .field("max-retransmits", 0i32)
         .build()
-}
-
-/// Forward inbound `control`-channel bytes as `PeerEvent::Control`. The robot both
-/// creates and receives on this channel (DCEP channels are bidirectional).
-fn wire_control_channel(dc: &gst_webrtc::WebRTCDataChannel, tx: &mpsc::UnboundedSender<PeerEvent>) {
-    let tx = tx.clone();
-    dc.connect("on-message-data", false, move |vals| {
-        if let Ok(bytes) = vals[1].get::<glib::Bytes>() {
-            let _ = tx.send(PeerEvent::Control(bytes.to_vec()));
-        }
-        None
-    });
 }
 
 /// Handle channels the operator creates on this session. Only reliable, ordered
@@ -621,6 +627,14 @@ impl Consumer {
     /// Latest GCC bandwidth estimate in bit/s; `None` without `rtpgccbwe`.
     pub fn estimated_bitrate(&self) -> Option<u32> {
         Some(self.gcc_bps.load(std::sync::atomic::Ordering::Relaxed)).filter(|&b| b > 0)
+    }
+
+    /// Reply to a command on the reliable `command` channel.
+    pub fn send_command_result(&self, result: &vantage_protocol::CommandResult) -> Result<()> {
+        let bytes = vantage_protocol::codec::encode(result)?;
+        self.command_channel
+            .emit_by_name::<()>("send-data", &[&glib::Bytes::from(&bytes)]);
+        Ok(())
     }
 
     /// Send bytes on the telemetry data channel.

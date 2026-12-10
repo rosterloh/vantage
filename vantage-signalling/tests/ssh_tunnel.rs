@@ -34,6 +34,19 @@ async fn echo_server() -> String {
 /// them in the background. Resolves once the operator's telemetry channel is open
 /// (the SCTP association is up).
 async fn connect(media: &RobotMedia) -> (Arc<Consumer>, Arc<Peer>) {
+    let (c, p, _) = connect_with_commands(media).await;
+    (c, p)
+}
+
+/// `Command` channel bytes seen by the robot and by the operator.
+struct CommandRx {
+    robot: mpsc::UnboundedReceiver<Vec<u8>>,
+    operator: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+async fn connect_with_commands(media: &RobotMedia) -> (Arc<Consumer>, Arc<Peer>, CommandRx) {
+    let (robot_cmd_tx, robot_cmd_rx) = mpsc::unbounded_channel();
+    let (op_cmd_tx, op_cmd_rx) = mpsc::unbounded_channel();
     let (robot_tx, mut robot_rx) = mpsc::unbounded_channel();
     let consumer = media
         .add_consumer(SessionId("ssh-test".into()), robot_tx)
@@ -45,8 +58,14 @@ async fn connect(media: &RobotMedia) -> (Arc<Consumer>, Arc<Peer>) {
         let peer = peer.clone();
         tokio::spawn(async move {
             while let Some((_, ev)) = robot_rx.recv().await {
-                if let PeerEvent::LocalDescription(sig) | PeerEvent::LocalIce(sig) = ev {
-                    peer.handle_signal(sig).unwrap();
+                match ev {
+                    PeerEvent::LocalDescription(sig) | PeerEvent::LocalIce(sig) => {
+                        peer.handle_signal(sig).unwrap();
+                    }
+                    PeerEvent::Command(b) => {
+                        let _ = robot_cmd_tx.send(b);
+                    }
+                    _ => {}
                 }
             }
         });
@@ -70,6 +89,9 @@ async fn connect(media: &RobotMedia) -> (Arc<Consumer>, Arc<Peer>) {
                     }
                     PeerEvent::DataChannelOpen => {
                         let _ = open_tx.send(());
+                    }
+                    PeerEvent::Command(b) => {
+                        let _ = op_cmd_tx.send(b);
                     }
                     _ => {}
                 }
@@ -96,7 +118,14 @@ async fn connect(media: &RobotMedia) -> (Arc<Consumer>, Arc<Peer>) {
             }
         });
     }
-    (consumer, peer)
+    (
+        consumer,
+        peer,
+        CommandRx {
+            robot: robot_cmd_rx,
+            operator: op_cmd_rx,
+        },
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -189,4 +218,46 @@ async fn session_reports_checkpoints_and_rtp_stats() {
     assert!(robot.bytes > 0, "{robot:?}");
     let client = peer.rtp_stats().await.expect("client stats");
     assert!(client.bytes > 0, "{client:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_goes_on_the_reliable_channel_and_gets_its_result() {
+    use vantage_protocol::{Command, CommandKind, CommandResult, ControlMsg, OperatorMsg, codec};
+    let media = RobotMedia::new(&[]).expect("robot media builds");
+    let (consumer, peer, mut cmds) = connect_with_commands(&media).await;
+
+    // The command channel arrives at the operator just after the telemetry one.
+    let id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            peer.send(&OperatorMsg::Teleop(ControlMsg::KeepAlive))
+                .unwrap();
+            if let Some(id) = peer.send(&OperatorMsg::Command(CommandKind::Stop)).unwrap() {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("command channel arrives");
+
+    let bytes = tokio::time::timeout(Duration::from_secs(5), cmds.robot.recv())
+        .await
+        .expect("robot receives the command")
+        .unwrap();
+    let cmd: Command = codec::decode(&bytes).unwrap();
+    assert_eq!((cmd.id, cmd.kind), (id, CommandKind::Stop));
+    assert!(
+        cmd.teleop_seq >= 1,
+        "stamped with the teleop sent before it"
+    );
+
+    consumer
+        .send_command_result(&CommandResult { id, result: Ok(()) })
+        .unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), cmds.operator.recv())
+        .await
+        .expect("operator receives the result")
+        .unwrap();
+    let r: CommandResult = codec::decode(&bytes).unwrap();
+    assert_eq!(r, CommandResult { id, result: Ok(()) });
 }
