@@ -204,6 +204,24 @@ every SSH connection that rode on it.
 - Bulk copies share the link with video. On thin or TURN-relayed links, expect
   `scp` to lower video quality.
 
+## Control lane (no WebRTC)
+
+Scripts, CI jobs and agents can send commands and read telemetry over the client
+WebSocket alone, without ICE or a video stack. The coordinator relays them to the
+robot's signalling socket, and the robot handles them in the same dispatcher as
+the WebRTC `command` channel. It needs `VANTAGE_COORDINATOR_TOKEN` set on the
+coordinator; teleop (`Move`) never goes this way.
+
+Connect to `/ws/client` with the bearer token, then send JSON text frames:
+
+```json
+{"type":"command","robot":"robot-1","cmd":{"id":1,"kind":"stop"}}
+{"type":"watch_telemetry","robot":"robot-1"}
+```
+
+Replies are `{"type":"command_result","robot":"robot-1","result":{"id":1,"result":{"Ok":null}}}`
+and, once a second while watching, `{"type":"telemetry","robot":"robot-1","info":{…}}`.
+
 ## Security
 
 ### Bearer-token auth

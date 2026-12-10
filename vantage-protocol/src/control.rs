@@ -22,7 +22,7 @@ pub enum ControlMsg {
 /// A one-shot operator command. Unlike teleop it must arrive and gets a reply, so
 /// it travels on the reliable `command` channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum CommandKind {
     /// Halt teleop now. A `Move` sent before the stop that arrives after it is ignored.
     Stop,

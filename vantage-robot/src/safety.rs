@@ -141,6 +141,10 @@ impl Freshness {
     /// Reject this session's teleop at or below `seq`: it was sent before a command
     /// that has already been handled.
     pub fn fence(&mut self, session: &SessionId, seq: u64) {
+        // 0: the sender has sent no teleop (e.g. the control lane); nothing to fence.
+        if seq == 0 {
+            return;
+        }
         let st = self
             .sessions
             .entry(session.clone())

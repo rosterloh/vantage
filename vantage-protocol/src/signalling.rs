@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::control::{Command, CommandResult};
 use crate::ids::{RobotId, SessionId};
+use crate::telemetry::DeviceInfo;
 
 /// What a robot advertises and what clients see in the discovery list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +60,13 @@ pub enum RobotMsg {
         to: SessionId,
         signal: Signal,
     },
+    /// Reply to a control-lane `ServerMsg::Command` from session `to`.
+    CommandResult {
+        to: SessionId,
+        result: CommandResult,
+    },
+    /// Telemetry for control-lane watchers; sent only while `TelemetryWatched { on: true }`.
+    Telemetry(DeviceInfo),
 }
 
 /// client -> coordinator
@@ -74,6 +83,16 @@ pub enum ClientMsg {
     },
     /// How a dial went; sent once per dial, success or failure.
     DialReport(DialReport),
+    /// Control lane: a command relayed through the coordinator, no WebRTC needed.
+    /// Needs coordinator auth. Teleop never goes this way.
+    Command {
+        robot: RobotId,
+        cmd: Command,
+    },
+    /// Control lane: receive `robot`'s telemetry until this socket closes.
+    WatchTelemetry {
+        robot: RobotId,
+    },
 }
 
 /// Furthest checkpoint a client dial reached. Ordered: each implies the ones before.
@@ -176,6 +195,17 @@ pub enum ServerMsg {
     },
     /// Coordinator-side error string.
     Error { message: String },
+    /// To a robot: a control-lane command from client session `from`.
+    Command { from: SessionId, cmd: Command },
+    /// To a client: a robot's reply to its control-lane command.
+    CommandResult {
+        robot: RobotId,
+        result: CommandResult,
+    },
+    /// To a robot: whether any control-lane client is watching its telemetry.
+    TelemetryWatched { on: bool },
+    /// To a control-lane watcher: one telemetry sample.
+    Telemetry { robot: RobotId, info: DeviceInfo },
 }
 
 #[cfg(test)]
@@ -279,6 +309,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(partial.segments(), [("offer", 100), ("ice", 150)]);
+    }
+
+    #[test]
+    fn control_lane_messages_round_trip() {
+        use crate::control::CommandKind;
+        let cmd = Command {
+            id: 1,
+            teleop_seq: 0,
+            kind: CommandKind::Stop,
+        };
+        let client = ClientMsg::Command {
+            robot: RobotId("r".into()),
+            cmd,
+        };
+        let json = serde_json::to_string(&client).unwrap();
+        assert_eq!(client, serde_json::from_str::<ClientMsg>(&json).unwrap());
+        // What a script would type: teleop_seq may be left out.
+        let typed = r#"{"type":"command","robot":"r","cmd":{"id":1,"kind":"stop"}}"#;
+        assert_eq!(client, serde_json::from_str::<ClientMsg>(typed).unwrap());
+        let reply = RobotMsg::CommandResult {
+            to: SessionId("s".into()),
+            result: CommandResult {
+                id: 1,
+                result: Err("no".into()),
+            },
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(reply, serde_json::from_str::<RobotMsg>(&json).unwrap());
     }
 
     #[test]

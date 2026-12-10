@@ -734,3 +734,104 @@ async fn only_robots_get_turn_and_it_is_short_lived() {
         "{expiry} vs {now}"
     );
 }
+
+#[tokio::test]
+async fn control_lane_relays_commands_and_telemetry() {
+    use vantage_protocol::telemetry::DeviceInfo;
+    use vantage_protocol::{Command, CommandKind, CommandResult};
+    let addr = spawn_server_with_auth().await;
+    let mut robot = connect_with_token(addr, "/ws/robot", TEST_TOKEN).await;
+    send_json(&mut robot, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut lane = connect_with_token(addr, "/ws/client", TEST_TOKEN).await;
+    let id = RobotId("robot-1".into());
+
+    let cmd = Command {
+        id: 9,
+        teleop_seq: 0,
+        kind: CommandKind::Stop,
+    };
+    send_json(
+        &mut lane,
+        &ClientMsg::Command {
+            robot: id.clone(),
+            cmd,
+        },
+    )
+    .await;
+    let from = match recv_json::<ServerMsg>(&mut robot).await {
+        ServerMsg::Command { from, cmd: got } => {
+            assert_eq!(got, cmd);
+            from
+        }
+        other => panic!("expected Command, got {other:?}"),
+    };
+    let result = CommandResult {
+        id: 9,
+        result: Ok(()),
+    };
+    send_json(
+        &mut robot,
+        &RobotMsg::CommandResult {
+            to: from,
+            result: result.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut lane).await,
+        ServerMsg::CommandResult {
+            robot: id.clone(),
+            result
+        }
+    );
+
+    send_json(&mut lane, &ClientMsg::WatchTelemetry { robot: id.clone() }).await;
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut robot).await,
+        ServerMsg::TelemetryWatched { on: true }
+    );
+    let info = DeviceInfo {
+        cpu_percent: 1.0,
+        mem_used_mb: 1,
+        mem_total_mb: 2,
+        temps: vec![],
+        uptime_s: 3,
+    };
+    send_json(&mut robot, &RobotMsg::Telemetry(info.clone())).await;
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut lane).await,
+        ServerMsg::Telemetry { robot: id, info }
+    );
+
+    drop(lane);
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut robot).await,
+        ServerMsg::TelemetryWatched { on: false }
+    );
+}
+
+#[tokio::test]
+async fn control_lane_is_refused_without_auth() {
+    use vantage_protocol::{Command, CommandKind};
+    let addr = spawn_server().await;
+    let mut robot = connect(addr, "/ws/robot").await;
+    send_json(&mut robot, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut lane = connect(addr, "/ws/client").await;
+    let cmd = Command {
+        id: 1,
+        teleop_seq: 0,
+        kind: CommandKind::Stop,
+    };
+    send_json(
+        &mut lane,
+        &ClientMsg::Command {
+            robot: RobotId("robot-1".into()),
+            cmd,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_json::<ServerMsg>(&mut lane).await,
+        ServerMsg::Error { .. }
+    ));
+}

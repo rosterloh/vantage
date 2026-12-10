@@ -44,6 +44,8 @@ pub struct AppState {
     /// The token lets cleanup tell whether the entry still belongs to the socket
     /// tearing itself down, or was already replaced by a reconnect.
     pub peers: Mutex<std::collections::HashMap<String, (u64, Outbound)>>,
+    /// Control-lane telemetry watchers per robot.
+    pub watchers: Mutex<std::collections::HashMap<RobotId, std::collections::HashSet<SessionId>>>,
     /// STUN servers, served to every peer.
     pub ice_servers: Vec<IceServer>,
     /// TURN relay, served only to robots (`/ice?robot=<id>`).
@@ -79,6 +81,7 @@ impl AppState {
             registry: Mutex::new(Registry::new(Duration::from_secs(15))),
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
+            watchers: Mutex::default(),
             ice_servers: vantage_protocol::signalling::default_ice(),
             turn,
             idle_timeout: PEER_IDLE_TIMEOUT,
@@ -93,6 +96,7 @@ impl AppState {
             registry: Mutex::new(Registry::new(ttl)),
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
+            watchers: Mutex::default(),
             ice_servers,
             turn: None,
             idle_timeout,
@@ -273,6 +277,16 @@ pub async fn handle_robot(socket: WebSocket, state: Arc<AppState>) {
                     .lock()
                     .await
                     .insert(id.0.clone(), (conn, tx_out.clone()));
+                // A reconnecting robot learns about watchers it already had.
+                if state
+                    .watchers
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|w| !w.is_empty())
+                {
+                    send_or_drop(&id.0, &tx_out, ServerMsg::TelemetryWatched { on: true });
+                }
                 my_id = Some(id);
             }
             RobotMsg::Heartbeat => {
@@ -286,6 +300,28 @@ pub async fn handle_robot(socket: WebSocket, state: Arc<AppState>) {
             }
             RobotMsg::Signal { to, signal } => {
                 relay_to(&state, &to.0, ServerMsg::Signal { from: None, signal }).await;
+            }
+            RobotMsg::CommandResult { to, result } => {
+                if let Some(robot) = my_id.clone() {
+                    relay_to(&state, &to.0, ServerMsg::CommandResult { robot, result }).await;
+                }
+            }
+            RobotMsg::Telemetry(info) => {
+                let Some(robot) = &my_id else { continue };
+                let watchers: Vec<SessionId> = state
+                    .watchers
+                    .lock()
+                    .await
+                    .get(robot)
+                    .map(|w| w.iter().cloned().collect())
+                    .unwrap_or_default();
+                for s in watchers {
+                    let msg = ServerMsg::Telemetry {
+                        robot: robot.clone(),
+                        info: info.clone(),
+                    };
+                    relay_to(&state, &s.0, msg).await;
+                }
             }
         }
     }
@@ -379,10 +415,21 @@ fn record_dial(session: &SessionId, r: &DialReport) {
     }
 }
 
-async fn relay_to(state: &Arc<AppState>, peer_key: &str, msg: ServerMsg) {
-    if let Some((_, out)) = state.peers.lock().await.get(peer_key) {
-        send_or_drop(peer_key, out, msg);
-    }
+/// Queue `msg` for a peer; false if no such peer is connected.
+async fn relay_to(state: &Arc<AppState>, peer_key: &str, msg: ServerMsg) -> bool {
+    let peers = state.peers.lock().await;
+    let Some((_, out)) = peers.get(peer_key) else {
+        return false;
+    };
+    send_or_drop(peer_key, out, msg);
+    true
+}
+
+/// The control lane carries commands to robots, so it never runs unauthenticated.
+fn lane_refused(state: &AppState) -> Option<ServerMsg> {
+    state.auth_token.is_none().then(|| ServerMsg::Error {
+        message: "control lane needs VANTAGE_COORDINATOR_TOKEN on the coordinator".into(),
+    })
 }
 
 #[tracing::instrument(skip_all)]
@@ -492,7 +539,51 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
                 }
             }
             ClientMsg::DialReport(r) => record_dial(&session, &r),
+            ClientMsg::Command { robot, cmd } => {
+                if let Some(err) = lane_refused(&state) {
+                    send_or_drop(&session.0, &tx_out, err);
+                    continue;
+                }
+                let msg = ServerMsg::Command {
+                    from: session.clone(),
+                    cmd,
+                };
+                if !relay_to(&state, &robot.0, msg).await {
+                    let message = format!("robot {robot} is not connected");
+                    send_or_drop(&session.0, &tx_out, ServerMsg::Error { message });
+                }
+            }
+            ClientMsg::WatchTelemetry { robot } => {
+                if let Some(err) = lane_refused(&state) {
+                    send_or_drop(&session.0, &tx_out, err);
+                    continue;
+                }
+                let first = {
+                    let mut w = state.watchers.lock().await;
+                    let set = w.entry(robot.clone()).or_default();
+                    set.insert(session.clone()) && set.len() == 1
+                };
+                if first {
+                    relay_to(&state, &robot.0, ServerMsg::TelemetryWatched { on: true }).await;
+                }
+            }
         }
+    }
+
+    // Stop watching; tell robots that lost their last watcher.
+    let idle: Vec<RobotId> = {
+        let mut w = state.watchers.lock().await;
+        let mut idle = Vec::new();
+        w.retain(|robot, set| {
+            if set.remove(&session) && set.is_empty() {
+                idle.push(robot.clone());
+            }
+            !set.is_empty()
+        });
+        idle
+    };
+    for robot in idle {
+        relay_to(&state, &robot.0, ServerMsg::TelemetryWatched { on: false }).await;
     }
 
     // Cleanup: client disconnected -> close session, notify robot.

@@ -200,6 +200,8 @@ async fn main() -> Result<()> {
     // trips promptly.
     let mut watchdog_tick = tokio::time::interval(Duration::from_millis(100));
 
+    // A control-lane client is watching telemetry through the coordinator.
+    let mut lane_watched = false;
     let mut received_shutdown = false;
     loop {
         tokio::select! {
@@ -242,6 +244,14 @@ async fn main() -> Result<()> {
                         }
                     }
                     Ok(Some(ServerMsg::Signal { from: None, .. })) => {}
+                    // Control lane: same dispatcher as the WebRTC command channel.
+                    Ok(Some(ServerMsg::Command { from, cmd })) => {
+                        let result = commands::dispatch(&from, &cmd, &mut watchdog, &mut freshness);
+                        if out_tx.try_send(RobotMsg::CommandResult { to: from, result }).is_err() {
+                            tracing::warn!("coordinator outbound full/closed — dropping command result");
+                        }
+                    }
+                    Ok(Some(ServerMsg::TelemetryWatched { on })) => lane_watched = on,
                     Ok(Some(ServerMsg::Error { message })) => tracing::warn!("coordinator error: {message}"),
                     Ok(_) => {}
                 }
@@ -311,6 +321,9 @@ async fn main() -> Result<()> {
             _ = telemetry_tick.tick() => {
                 let info = sampler.sample();
                 metrics.record_device(&info);
+                if lane_watched {
+                    let _ = out_tx.try_send(RobotMsg::Telemetry(info.clone()));
+                }
                 for (s, c) in &consumers {
                     if dc_open.contains(s) {
                         metrics.record_stream(c, "coordinator");
