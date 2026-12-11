@@ -44,6 +44,9 @@ pub struct AppState {
     /// The token lets cleanup tell whether the entry still belongs to the socket
     /// tearing itself down, or was already replaced by a reconnect.
     pub peers: Mutex<std::collections::HashMap<String, (u64, Outbound)>>,
+    /// Control-lane (session, robot) pairs; `true` once the session subscribed to
+    /// telemetry. Robots may only answer these sessions.
+    pub lanes: Mutex<std::collections::HashMap<(SessionId, RobotId), bool>>,
     /// STUN servers, handed to every peer.
     pub ice_servers: Vec<IceServer>,
     /// TURN relay, added to `/ice?robot=<id>` only.
@@ -80,6 +83,7 @@ impl AppState {
             registry: Mutex::new(Registry::new(Duration::from_secs(15))),
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
+            lanes: Mutex::default(),
             ice_servers: vantage_protocol::signalling::default_ice(),
             turn,
             idle_timeout: PEER_IDLE_TIMEOUT,
@@ -94,6 +98,7 @@ impl AppState {
             registry: Mutex::new(Registry::new(ttl)),
             sessions: Mutex::new(Sessions::default()),
             peers: Mutex::new(std::collections::HashMap::new()),
+            lanes: Mutex::default(),
             ice_servers,
             turn: None,
             idle_timeout,
@@ -291,12 +296,12 @@ pub async fn handle_robot(socket: WebSocket, state: Arc<AppState>) {
                 relay_to(&state, &to.0, ServerMsg::Signal { from: None, signal }).await;
             }
             RobotMsg::CommandResult { to, result } => {
-                if let Some(robot) = my_id.clone() {
+                if let Some(robot) = lane_peer(&state, &to, &my_id).await {
                     relay_to(&state, &to.0, ServerMsg::CommandResult { robot, result }).await;
                 }
             }
             RobotMsg::Telemetry { to, info } => {
-                if let Some(robot) = my_id.clone() {
+                if let Some(robot) = lane_peer(&state, &to, &my_id).await {
                     relay_to(&state, &to.0, ServerMsg::Telemetry { robot, info }).await;
                 }
             }
@@ -315,8 +320,15 @@ pub async fn handle_robot(socket: WebSocket, state: Arc<AppState>) {
         if owned {
             state.registry.lock().await.remove(&id);
             state.peers.lock().await.remove(&id.0);
-            // Notify any clients attached to this robot.
-            let orphaned = state.sessions.lock().await.sessions_for(&id);
+            // Notify any clients attached to this robot, media or control lane.
+            let mut orphaned = state.sessions.lock().await.sessions_for(&id);
+            state.lanes.lock().await.retain(|(s, r), _| {
+                let gone = *r == id;
+                if gone && !orphaned.contains(s) {
+                    orphaned.push(s.clone());
+                }
+                !gone
+            });
             for s in orphaned {
                 relay_to(
                     &state,
@@ -415,8 +427,6 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
 
     // Each client connection is one session.
     let session = SessionId(format!("sess-{}", uuid_like()));
-    // Robots this session subscribed to over the control lane.
-    let mut lane_robots: std::collections::HashSet<RobotId> = Default::default();
     state
         .peers
         .lock()
@@ -467,6 +477,17 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
                         },
                     )
                     .await;
+                    // That also ended the session's lane telemetry there; renew it.
+                    let key = (session.clone(), prev_robot.clone());
+                    if state.lanes.lock().await.get(&key) == Some(&true) {
+                        let from = session.clone();
+                        relay_to(
+                            &state,
+                            &prev_robot.0,
+                            ServerMsg::SubscribeTelemetry { from },
+                        )
+                        .await;
+                    }
                 }
                 state
                     .sessions
@@ -510,14 +531,23 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
             ClientMsg::Command { robot, id, cmd } => {
                 if lane_allowed(&state, &session, &tx_out, &robot).await {
                     // The robot sees every lane session; it is told when this one ends.
-                    lane_robots.insert(robot.clone());
+                    state
+                        .lanes
+                        .lock()
+                        .await
+                        .entry((session.clone(), robot.clone()))
+                        .or_insert(false);
                     let from = session.clone();
                     relay_to(&state, &robot.0, ServerMsg::Command { from, id, cmd }).await;
                 }
             }
             ClientMsg::SubscribeTelemetry { robot } => {
                 if lane_allowed(&state, &session, &tx_out, &robot).await {
-                    lane_robots.insert(robot.clone());
+                    state
+                        .lanes
+                        .lock()
+                        .await
+                        .insert((session.clone(), robot.clone()), true);
                     let from = session.clone();
                     relay_to(&state, &robot.0, ServerMsg::SubscribeTelemetry { from }).await;
                 }
@@ -526,9 +556,20 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
     }
 
     // Cleanup: client disconnected -> close session, notify robot(s).
-    let media_robot = state.sessions.lock().await.close(&session);
-    lane_robots.extend(media_robot);
-    for robot in lane_robots {
+    let mut robots: std::collections::HashSet<RobotId> = state
+        .sessions
+        .lock()
+        .await
+        .close(&session)
+        .into_iter()
+        .collect();
+    state.lanes.lock().await.retain(|(s, r), _| {
+        if *s == session {
+            robots.insert(r.clone());
+        }
+        *s != session
+    });
+    for robot in robots {
         relay_to(
             &state,
             &robot.0,
@@ -549,6 +590,17 @@ pub async fn handle_client(socket: WebSocket, state: Arc<AppState>) {
         state.peers.lock().await.remove(&session.0);
     }
     pump.abort();
+}
+
+/// The robot (`me`) if `session` opened a control lane with it.
+async fn lane_peer(
+    state: &Arc<AppState>,
+    session: &SessionId,
+    me: &Option<RobotId>,
+) -> Option<RobotId> {
+    let robot = me.clone()?;
+    let key = (session.clone(), robot);
+    state.lanes.lock().await.contains_key(&key).then_some(key.1)
 }
 
 /// The control lane needs coordinator auth (it skips the WebRTC session) and a

@@ -795,3 +795,70 @@ async fn control_lane_needs_coordinator_auth() {
         other => panic!("expected Error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn control_lane_client_hears_when_the_robot_leaves() {
+    let addr = spawn_server_with_auth().await;
+    let mut robot_ws = connect_with_token(addr, "/ws/robot", TEST_TOKEN).await;
+    send_json(&mut robot_ws, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut client_ws = connect_with_token(addr, "/ws/client", TEST_TOKEN).await;
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    let _: ServerMsg = recv_json(&mut client_ws).await;
+
+    let robot = RobotId("robot-1".into());
+    send_json(
+        &mut client_ws,
+        &ClientMsg::SubscribeTelemetry {
+            robot: robot.clone(),
+        },
+    )
+    .await;
+    // Sync point: the robot has the subscription, so the lane is recorded.
+    let _: ServerMsg = recv_json(&mut robot_ws).await;
+    drop(robot_ws);
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut client_ws).await,
+        ServerMsg::RobotDisconnected { robot }
+    );
+}
+
+#[tokio::test]
+async fn robot_cannot_answer_a_session_without_a_lane() {
+    use vantage_protocol::CommandResult;
+    let addr = spawn_server_with_auth().await;
+    let mut robot_ws = connect_with_token(addr, "/ws/robot", TEST_TOKEN).await;
+    send_json(&mut robot_ws, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut client_ws = connect_with_token(addr, "/ws/client", TEST_TOKEN).await;
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    let _: ServerMsg = recv_json(&mut client_ws).await;
+    // Learn the client's session id by connecting media, then disconnect nothing.
+    send_json(
+        &mut client_ws,
+        &ClientMsg::Connect {
+            robot: RobotId("robot-1".into()),
+        },
+    )
+    .await;
+    let session = match recv_json::<ServerMsg>(&mut robot_ws).await {
+        ServerMsg::ClientConnected { session } => session,
+        other => panic!("expected ClientConnected, got {other:?}"),
+    };
+    let _connected: ServerMsg = recv_json(&mut client_ws).await;
+    send_json(
+        &mut robot_ws,
+        &RobotMsg::CommandResult {
+            to: session,
+            result: CommandResult {
+                id: 1,
+                result: Ok(()),
+            },
+        },
+    )
+    .await;
+    // Dropped: the next thing the client sees is its own ListRobots reply.
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    assert!(matches!(
+        recv_json::<ServerMsg>(&mut client_ws).await,
+        ServerMsg::RobotList { .. }
+    ));
+}

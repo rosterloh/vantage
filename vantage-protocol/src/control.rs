@@ -34,9 +34,11 @@ pub struct CommandResult {
 }
 
 /// Anything an operator sends the robot. The variant picks the data channel, so
-/// a command can never go out on the unreliable teleop path.
+/// a command can never go out on the unreliable teleop path. Untagged, so teleop
+/// keeps the wire format it had before commands existed (a `Teleop` object; a
+/// `Command` is a bare string) and older clients and robots still interoperate.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum ControlMsg {
     Teleop(Teleop),
     Command(Command),
@@ -102,6 +104,20 @@ mod tests {
             crate::codec::decode::<ControlEnvelope>(&bytes).unwrap(),
             env
         );
+    }
+
+    #[test]
+    fn teleop_keeps_the_pre_command_wire_format() {
+        let old = r#"{"seq":1,"sent_ms":2,"msg":{"kind":"move","linear":0.5,"angular":0.0}}"#;
+        let env: ControlEnvelope = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            env.msg,
+            ControlMsg::Teleop(Teleop::Move {
+                linear: 0.5,
+                angular: 0.0
+            })
+        );
+        assert_eq!(serde_json::to_string(&env).unwrap(), old);
     }
 
     #[test]

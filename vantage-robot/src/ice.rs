@@ -28,8 +28,13 @@ pub async fn fetch_ice(
     Ok(servers)
 }
 
+/// Retry interval after a failed fetch.
+pub const RETRY: Duration = Duration::from_secs(30);
+
 /// Half the remaining lifetime of the soonest-expiring minted TURN credential
 /// (username `<expiry unix secs>:<robot>`); `None` when nothing expires.
+/// Clamped, because the expiry comes from the coordinator's clock: a robot clock
+/// far ahead would otherwise refetch in a tight loop, far behind never refetch.
 pub fn refresh_after(ice: &[IceServer], now: SystemTime) -> Option<Duration> {
     let expiry = ice
         .iter()
@@ -43,7 +48,10 @@ pub fn refresh_after(ice: &[IceServer], now: SystemTime) -> Option<Duration> {
         })
         .min()?;
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    Some(Duration::from_secs(expiry.saturating_sub(now) / 2))
+    // Max is half the coordinator's 1 h TTL.
+    Some(
+        Duration::from_secs(expiry.saturating_sub(now) / 2).clamp(RETRY, Duration::from_secs(1800)),
+    )
 }
 
 #[cfg(test)]
@@ -62,11 +70,16 @@ mod tests {
     fn refreshes_at_half_the_remaining_lifetime() {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         assert_eq!(
-            refresh_after(&[turn("4600:robot-1")], now),
+            refresh_after(&[turn("3400:robot-1")], now),
+            Some(Duration::from_secs(1_200))
+        );
+        // Robot clock ahead of the coordinator: already "expired", but no tight loop.
+        assert_eq!(refresh_after(&[turn("500:r")], now), Some(RETRY));
+        // Robot clock far behind: still refreshed within the TTL.
+        assert_eq!(
+            refresh_after(&[turn("99999999:r")], now),
             Some(Duration::from_secs(1_800))
         );
-        // Already expired: refresh now.
-        assert_eq!(refresh_after(&[turn("500:r")], now), Some(Duration::ZERO));
     }
 
     #[test]

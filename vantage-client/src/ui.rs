@@ -30,11 +30,17 @@ fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
 /// A key press sends a directional Move; release sends a neutral stop; the
 /// keepalive beat keeps the robot watchdog armed during an idle hold.
 pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<ControlMsg>) {
+    // Key auto-repeat must not queue a Stop per repeat on the reliable channel.
+    let stop_held = std::rc::Rc::new(std::cell::Cell::new(false));
     {
         let tx = control_tx.clone();
         let weak = ui.as_weak();
+        let stop_held = stop_held.clone();
         ui.on_key_pressed_text(move |text| {
             if let Some((msg, label)) = key_to_move(&text) {
+                if matches!(msg, ControlMsg::Command(_)) && stop_held.replace(true) {
+                    return;
+                }
                 let _ = tx.send(msg);
                 if let Some(ui) = weak.upgrade() {
                     ui.set_drive_text(label.into());
@@ -46,6 +52,7 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         let tx = control_tx.clone();
         let weak = ui.as_weak();
         ui.on_key_released_text(move |_| {
+            stop_held.set(false);
             let _ = tx.send(
                 Teleop::Move {
                     linear: 0.0,

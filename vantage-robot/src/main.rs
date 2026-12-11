@@ -40,12 +40,12 @@ async fn main() -> Result<()> {
 
     // ICE is fetched from the coordinator, but on the offline LAN path the coordinator
     // is unreachable — fall back to STUN-only (host candidates carry the LAN).
-    let ice = ice::fetch_ice(&coord, token.as_deref(), &id)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("ICE fetch failed ({e}) — using STUN-only defaults (LAN/direct path)");
-            default_ice()
-        });
+    let fetched = ice::fetch_ice(&coord, token.as_deref(), &id).await;
+    let ice_ok = fetched.is_ok();
+    let ice = fetched.unwrap_or_else(|e| {
+        tracing::warn!("ICE fetch failed ({e}) — using STUN-only defaults until it succeeds");
+        default_ice()
+    });
     // SSH tunnels are off unless VANTAGE_SSH_ENABLE is set; advertise them only then.
     let ssh = SshTunnelConfig::from_env();
     let mut capabilities = vec!["telemetry".to_string()];
@@ -72,17 +72,26 @@ async fn main() -> Result<()> {
     {
         let (media, coord, token, id) = (media.clone(), coord.clone(), token.clone(), id.clone());
         tokio::spawn(async move {
-            let mut ice = ice;
-            while let Some(wait) = ice::refresh_after(&ice, std::time::SystemTime::now()) {
+            let (mut ice, mut ok) = (ice, ice_ok);
+            loop {
+                let wait = if ok {
+                    // Nothing expires (STUN only, or static TURN credentials).
+                    let Some(w) = ice::refresh_after(&ice, std::time::SystemTime::now()) else {
+                        break;
+                    };
+                    w
+                } else {
+                    ice::RETRY
+                };
                 tokio::time::sleep(wait).await;
                 match ice::fetch_ice(&coord, token.as_deref(), &id).await {
                     Ok(fresh) => {
                         media.set_ice_servers(fresh.clone());
-                        ice = fresh;
+                        (ice, ok) = (fresh, true);
                     }
                     Err(e) => {
-                        tracing::warn!("TURN credential refresh failed ({e}); retrying in 30s");
-                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        tracing::warn!("ICE fetch failed ({e}); retrying in {:?}", ice::RETRY);
+                        ok = false;
                     }
                 }
             }
