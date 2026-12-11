@@ -21,9 +21,12 @@ pub enum Teleop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
-    /// Hold the neutral command. Teleop the sender sent before the stop is
-    /// discarded even if it arrives afterwards.
+    /// Hold the neutral command for every operator, on every path, until a
+    /// `Resume`. Teleop the sender sent before the stop is discarded even if it
+    /// arrives afterwards.
     Stop,
+    /// Clear a `Stop`; teleop acts again.
+    Resume,
 }
 
 /// The robot's answer to a `Command`; `id` is the command envelope's `seq`.

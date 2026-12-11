@@ -17,6 +17,7 @@ slint::include_modules!();
 fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
     let (linear, angular, label) = match text {
         " " => return Some((Command::Stop.into(), "■ stop")),
+        "r" | "R" => return Some((Command::Resume.into(), "▶ resume")),
         "w" | "W" => (1.0, 0.0, "▲ forward"),
         "s" | "S" => (-1.0, 0.0, "▼ reverse"),
         "a" | "A" => (0.0, -1.0, "◀ left"),
@@ -30,7 +31,7 @@ fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
 /// A key press sends a directional Move; release sends a neutral stop; the
 /// keepalive beat keeps the robot watchdog armed during an idle hold.
 pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<ControlMsg>) {
-    // Key auto-repeat must not queue a Stop per repeat on the reliable channel.
+    // Key auto-repeat must not queue a command per repeat on the reliable channel.
     let stop_held = std::rc::Rc::new(std::cell::Cell::new(false));
     {
         let tx = control_tx.clone();

@@ -100,7 +100,9 @@ async fn main() -> Result<()> {
     // Sessions whose telemetry data channel is open.
     let mut dc_open: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
     // Teleop disconnect failsafe: no command is acted on unless its session is live.
-    let mut control = control::Control::default();
+    // Robot-wide Stop latch, shared by the coordinator, lane and LAN paths.
+    let stop = control::StopLatch::default();
+    let mut control = control::Control::new(stop.clone());
     let mut sampler = Sampler::new();
     let metrics = RobotMetrics::new();
 
@@ -164,7 +166,7 @@ async fn main() -> Result<()> {
 
     // LAN fast path: direct signalling listener + mDNS advertisement, independent of
     // the coordinator so an offline LAN client can still discover and connect.
-    let direct_port = discovery::serve_direct(media.clone()).await?;
+    let direct_port = discovery::serve_direct(media.clone(), stop).await?;
     // Checked here so a typo stops the robot instead of advertising everything.
     let addrs = vantage_signalling::interfaces::from_env()?;
     let _mdns = match discovery::advertise(&robot_info, direct_port, &addrs) {

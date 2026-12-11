@@ -22,7 +22,7 @@ use crate::telemetry::Sampler;
 
 /// Bind the direct signalling listener on an ephemeral port and spawn its accept
 /// loop. Returns the bound port for the mDNS SRV record.
-pub async fn serve_direct(media: Arc<RobotMedia>) -> Result<u16> {
+pub async fn serve_direct(media: Arc<RobotMedia>, stop: crate::control::StopLatch) -> Result<u16> {
     let listener = TcpListener::bind("0.0.0.0:0")
         .await
         .context("bind direct signalling listener")?;
@@ -31,10 +31,10 @@ pub async fn serve_direct(media: Arc<RobotMedia>) -> Result<u16> {
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
-                    let media = media.clone();
+                    let (media, stop) = (media.clone(), stop.clone());
                     tokio::spawn(async move {
                         tracing::info!("direct client connecting from {addr}");
-                        if let Err(e) = handle_direct_client(media, stream).await {
+                        if let Err(e) = handle_direct_client(media, stop, stream).await {
                             tracing::warn!("direct client {addr} ended: {e}");
                         }
                     });
@@ -85,7 +85,11 @@ pub fn advertise(info: &RobotInfo, port: u16, addrs: &[IpAddr]) -> Result<Servic
 /// Drive one directly-connected client: create a consumer off the shared engine,
 /// offer immediately (robot is offerer), relay signalling, and enforce the teleop
 /// watchdog. Mirrors the coordinator path but scoped to a single peer.
-async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStream) -> Result<()> {
+async fn handle_direct_client(
+    media: Arc<RobotMedia>,
+    stop: crate::control::StopLatch,
+    stream: tokio::net::TcpStream,
+) -> Result<()> {
     let ws = PeerWs::accept(stream).await?;
     let (mut tx, mut rx) = ws.split();
 
@@ -109,7 +113,7 @@ async fn handle_direct_client(media: Arc<RobotMedia>, stream: tokio::net::TcpStr
 
     // Creating the consumer builds the offer and both data channels immediately.
     let consumer = media.add_consumer(session.clone(), events_tx)?;
-    let mut control = crate::control::Control::default();
+    let mut control = crate::control::Control::new(stop);
     control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
     let mut sampler = Sampler::new();

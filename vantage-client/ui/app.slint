@@ -4,7 +4,7 @@ export component AppWindow inherits Window {
     in property <styled-text> telemetry-text: @markdown("waiting for telemetry…");
     in property <string> status-text: "starting…";
     in property <string> drive-text: "idle";
-    // Teleop key events, forwarded to Rust for mapping (WASD → Move, release → neutral, Space → Stop command).
+    // Teleop key events, forwarded to Rust for mapping (WASD → Move, release → neutral, Space → Stop, R → Resume).
     callback key-pressed-text(string);
     callback key-released-text(string);
     title: "Vantage";

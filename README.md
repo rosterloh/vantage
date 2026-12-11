@@ -168,8 +168,9 @@ the channel (`ControlMsg` in `vantage-protocol`):
   `KeepAlive`). The newest command wins and the robot's watchdog covers loss.
 - `command`, reliable and ordered, for commands that need delivery and a reply.
   Each is answered with a `CommandResult` carrying the command's sequence number.
-  Today that is `Stop` (Space in the client): the robot holds the neutral command
-  and discards teleop the operator sent before the stop, even if it arrives after.
+  `Stop` (Space in the client) holds the neutral command for every operator, on
+  every path, until a `Resume` (R): teleop is ignored meanwhile, and teleop the
+  sender sent before the stop is discarded even if it arrives after.
 
 The robot drops a command sent on `control` and teleop sent on `command`.
 
@@ -180,6 +181,7 @@ over the client WebSocket (`/ws/client`, JSON):
 
 ```json
 {"type":"command","robot":"robot-1","id":1,"cmd":"stop"}
+{"type":"command","robot":"robot-1","id":2,"cmd":"resume"}
 {"type":"subscribe_telemetry","robot":"robot-1"}
 ```
 
