@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::control::{Command, CommandResult};
 use crate::ids::{RobotId, SessionId};
+use crate::telemetry::DeviceInfo;
 
 /// What a robot advertises and what clients see in the discovery list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +60,16 @@ pub enum RobotMsg {
         to: SessionId,
         signal: Signal,
     },
+    /// Control lane: the answer to a relayed `ServerMsg::Command`.
+    CommandResult {
+        to: SessionId,
+        result: CommandResult,
+    },
+    /// Control lane: telemetry for a session that subscribed.
+    Telemetry {
+        to: SessionId,
+        info: DeviceInfo,
+    },
 }
 
 /// client -> coordinator
@@ -74,6 +86,17 @@ pub enum ClientMsg {
     },
     /// How a dial went; sent once per dial, success or failure.
     DialReport(DialReport),
+    /// Control lane: run a command on `robot` without a WebRTC session. Needs
+    /// coordinator auth. Answered by `ServerMsg::CommandResult` with this `id`.
+    Command {
+        robot: RobotId,
+        id: u64,
+        cmd: Command,
+    },
+    /// Control lane: receive `robot`'s telemetry as `ServerMsg::Telemetry`.
+    SubscribeTelemetry {
+        robot: RobotId,
+    },
 }
 
 /// Furthest checkpoint a client dial reached. Ordered: each implies the ones before.
@@ -176,6 +199,21 @@ pub enum ServerMsg {
     },
     /// Coordinator-side error string.
     Error { message: String },
+    /// Control lane, to a robot: a client's command.
+    Command {
+        from: SessionId,
+        id: u64,
+        cmd: Command,
+    },
+    /// Control lane, to a robot: send this session telemetry until it disconnects.
+    SubscribeTelemetry { from: SessionId },
+    /// Control lane, to a client: a robot's answer to its command.
+    CommandResult {
+        robot: RobotId,
+        result: CommandResult,
+    },
+    /// Control lane, to a client: a robot's telemetry sample.
+    Telemetry { robot: RobotId, info: DeviceInfo },
 }
 
 #[cfg(test)]
@@ -279,6 +317,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(partial.segments(), [("offer", 100), ("ice", 150)]);
+    }
+
+    #[test]
+    fn control_lane_messages_round_trip() {
+        let msg = ClientMsg::Command {
+            robot: RobotId("robot-1".into()),
+            id: 1,
+            cmd: Command::Stop,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"command","robot":"robot-1","id":1,"cmd":"stop"}"#
+        );
+        assert_eq!(msg, serde_json::from_str::<ClientMsg>(&json).unwrap());
+        let msg = ServerMsg::CommandResult {
+            robot: RobotId("robot-1".into()),
+            result: CommandResult {
+                id: 1,
+                result: Ok(()),
+            },
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(msg, serde_json::from_str::<ServerMsg>(&json).unwrap());
     }
 
     #[test]

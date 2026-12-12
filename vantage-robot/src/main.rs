@@ -1,4 +1,6 @@
+mod control;
 mod discovery;
+mod ice;
 mod metrics;
 mod safety;
 mod telemetry;
@@ -15,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use vantage_protocol::codec;
-use vantage_protocol::signalling::{IceServer, RobotInfo, RobotMsg, ServerMsg, default_ice};
+use vantage_protocol::signalling::{RobotInfo, RobotMsg, ServerMsg, default_ice};
 use vantage_protocol::{RobotId, SessionId};
 use vantage_signalling::peer::PeerEvent;
 use vantage_signalling::robot_media::{Consumer, RobotMedia};
@@ -23,7 +25,6 @@ use vantage_signalling::tunnel::SshTunnelConfig;
 use vantage_signalling::ws::CoordinatorWs;
 
 use metrics::RobotMetrics;
-use safety::{Admit, Freshness, Watchdog};
 use telemetry::Sampler;
 
 #[tokio::main]
@@ -39,12 +40,12 @@ async fn main() -> Result<()> {
 
     // ICE is fetched from the coordinator, but on the offline LAN path the coordinator
     // is unreachable — fall back to STUN-only (host candidates carry the LAN).
-    let ice = fetch_ice(&coord, token.as_deref())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("ICE fetch failed ({e}) — using STUN-only defaults (LAN/direct path)");
-            default_ice()
-        });
+    let fetched = ice::fetch_ice(&coord, token.as_deref(), &id).await;
+    let ice_ok = fetched.is_ok();
+    let ice = fetched.unwrap_or_else(|e| {
+        tracing::warn!("ICE fetch failed ({e}) — using STUN-only defaults until it succeeds");
+        default_ice()
+    });
     // SSH tunnels are off unless VANTAGE_SSH_ENABLE is set; advertise them only then.
     let ssh = SshTunnelConfig::from_env();
     let mut capabilities = vec!["telemetry".to_string()];
@@ -66,12 +67,42 @@ async fn main() -> Result<()> {
     // plus the raw pre-encode branch. Built (and PLAYed) once; encoder runs once.
     // The same engine serves both the coordinator and LAN paths, so SSH applies to both.
     let media = Arc::new(RobotMedia::new(&ice)?.with_ssh(ssh));
+    // Minted TURN credentials expire: refresh in the background so adding a
+    // consumer never waits on the coordinator.
+    {
+        let (media, coord, token, id) = (media.clone(), coord.clone(), token.clone(), id.clone());
+        tokio::spawn(async move {
+            let (mut ice, mut ok) = (ice, ice_ok);
+            loop {
+                let wait = if ok {
+                    // Nothing expires (STUN only, or static TURN credentials).
+                    let Some(w) = ice::refresh_after(&ice, std::time::SystemTime::now()) else {
+                        break;
+                    };
+                    w
+                } else {
+                    ice::RETRY
+                };
+                tokio::time::sleep(wait).await;
+                match ice::fetch_ice(&coord, token.as_deref(), &id).await {
+                    Ok(fresh) => {
+                        media.set_ice_servers(fresh.clone());
+                        (ice, ok) = (fresh, true);
+                    }
+                    Err(e) => {
+                        tracing::warn!("ICE fetch failed ({e}); retrying in {:?}", ice::RETRY);
+                        ok = false;
+                    }
+                }
+            }
+        });
+    }
     // Sessions whose telemetry data channel is open.
     let mut dc_open: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
     // Teleop disconnect failsafe: no command is acted on unless its session is live.
-    let mut watchdog = Watchdog::default();
-    let mut freshness = Freshness::default();
-    let control_epoch = std::time::Instant::now();
+    // Robot-wide Stop latch, shared by the coordinator, lane and LAN paths.
+    let stop = control::StopLatch::default();
+    let mut control = control::Control::new(stop.clone());
     let mut sampler = Sampler::new();
     let metrics = RobotMetrics::new();
 
@@ -135,7 +166,7 @@ async fn main() -> Result<()> {
 
     // LAN fast path: direct signalling listener + mDNS advertisement, independent of
     // the coordinator so an offline LAN client can still discover and connect.
-    let direct_port = discovery::serve_direct(media.clone()).await?;
+    let direct_port = discovery::serve_direct(media.clone(), stop).await?;
     // Checked here so a typo stops the robot instead of advertising everything.
     let addrs = vantage_signalling::interfaces::from_env()?;
     let _mdns = match discovery::advertise(&robot_info, direct_port, &addrs) {
@@ -173,6 +204,8 @@ async fn main() -> Result<()> {
     }
     tracing::info!("registered as {id}");
     let mut consumers: HashMap<SessionId, Consumer> = HashMap::new();
+    // Control-lane sessions (no WebRTC) that asked for telemetry.
+    let mut lane_telemetry: std::collections::HashSet<SessionId> = Default::default();
 
     // Outbound writes are pumped through a bounded channel by a dedicated task so a
     // blocked coordinator socket write can never stall the select loop below (in
@@ -210,10 +243,10 @@ async fn main() -> Result<()> {
                             Ok(c) => c,
                             Err(e) => { tracing::warn!("failed to add consumer for {s}: {e}"); continue; }
                         };
-                        watchdog.arm(s.clone(), std::time::Instant::now());
+                        control.watchdog.arm(s.clone(), std::time::Instant::now());
                         // A replacement client starts a new seq/epoch; stale
                         // freshness state would judge all its commands OutOfOrder.
-                        freshness.forget(&s);
+                        control.freshness.forget(&s);
                         consumers.insert(s, c);
                     }
                     Ok(Some(ServerMsg::ClientDisconnected { session: s })) => {
@@ -221,10 +254,22 @@ async fn main() -> Result<()> {
                         if let Some(c) = consumers.remove(&s) {
                             media.remove_consumer(c);
                         }
-                        watchdog.disarm(&s);
-                        freshness.forget(&s);
+                        control.watchdog.disarm(&s);
+                        control.freshness.forget(&s);
                         tracing::warn!("safe-state entered: {s} (disconnect)");
                         dc_open.remove(&s);
+                        lane_telemetry.remove(&s);
+                    }
+                    // Control lane (#71): same dispatcher as the command data channel.
+                    Ok(Some(ServerMsg::Command { from, id, cmd })) => {
+                        let result = control.execute(&from, id, cmd);
+                        if out_tx.try_send(RobotMsg::CommandResult { to: from, result }).is_err() {
+                            tracing::warn!("coordinator outbound full/closed — dropping command result");
+                        }
+                    }
+                    Ok(Some(ServerMsg::SubscribeTelemetry { from })) => {
+                        tracing::info!("control-lane telemetry for {from}");
+                        lane_telemetry.insert(from);
                     }
                     Ok(Some(ServerMsg::Signal { from: Some(s), signal })) => {
                         if let Some(c) = consumers.get(&s)
@@ -251,35 +296,20 @@ async fn main() -> Result<()> {
                         dc_open.insert(s);
                     }
                     Some((_, PeerEvent::DataMessage(_))) => { /* telemetry is robot->client only */ }
-                    Some((s, PeerEvent::Control(bytes))) => {
-                        match codec::decode::<vantage_protocol::ControlEnvelope>(&bytes) {
-                            Ok(env) => {
-                                let arrival_ms = control_epoch.elapsed().as_millis() as u64;
-                                match freshness.admit(&s, env.seq, env.sent_ms, arrival_ms) {
-                                    Admit::Fresh => {
-                                        // A fresh command re-arms the watchdog (and clears any
-                                        // prior staleness trip — a momentary stall self-heals).
-                                        watchdog.feed(&s, std::time::Instant::now());
-                                        // SAFETY GATE: only act on the command while the session
-                                        // is live; otherwise hold the neutral command.
-                                        if watchdog.is_live(&s) {
-                                            act_on_control(&s, env.msg);
-                                        }
-                                    }
-                                    verdict => tracing::warn!(
-                                        "dropping control from {s}: {verdict:?} (seq {})",
-                                        env.seq
-                                    ),
-                                }
-                            }
-                            Err(e) => tracing::warn!("bad control message from {s}: {e}"),
+                    Some((s, PeerEvent::Control(bytes))) => control.on_teleop(&s, &bytes),
+                    Some((s, PeerEvent::Command(bytes))) => {
+                        if let Some(result) = control.on_command(&s, &bytes)
+                            && let Some(c) = consumers.get(&s)
+                            && let Err(e) = c.send_command_result(&result)
+                        {
+                            tracing::warn!("command result send failed for {s}: {e}");
                         }
                     }
                     None => {}
                 }
             }
             _ = watchdog_tick.tick() => {
-                for (s, reason) in watchdog.tick(std::time::Instant::now()) {
+                for (s, reason) in control.watchdog.tick(std::time::Instant::now()) {
                     // Neutral command held for this session (no actuator in the PoC).
                     tracing::warn!("safe-state entered: {s} ({reason})");
                 }
@@ -294,6 +324,9 @@ async fn main() -> Result<()> {
                     if dc_open.contains(s) {
                         metrics.record_stream(c, "coordinator");
                     }
+                }
+                for s in &lane_telemetry {
+                    let _ = out_tx.try_send(RobotMsg::Telemetry { to: s.clone(), info: info.clone() });
                 }
                 match codec::encode(&info) {
                     Ok(bytes) => {
@@ -318,8 +351,8 @@ async fn main() -> Result<()> {
 
     pump.abort();
     for (s, c) in consumers.drain() {
-        watchdog.disarm(&s);
-        freshness.forget(&s);
+        control.watchdog.disarm(&s);
+        control.freshness.forget(&s);
         media.remove_consumer(c);
     }
     if !received_shutdown {
@@ -345,32 +378,4 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
-}
-
-/// Act on a live teleop command. The PoC has no actuator, so "acting" means logging
-/// the command (a real robot would drive its motion layer here). KeepAlive carries no
-/// motion — it only re-armed the watchdog at the call site.
-fn act_on_control(session: &SessionId, msg: vantage_protocol::ControlMsg) {
-    use vantage_protocol::ControlMsg;
-    match msg {
-        ControlMsg::Move { linear, angular } => {
-            tracing::info!("acting on control {session}: move linear={linear} angular={angular}");
-        }
-        ControlMsg::KeepAlive => {}
-    }
-}
-
-async fn fetch_ice(coord: &str, token: Option<&str>) -> Result<Vec<IceServer>> {
-    let http = coord.replacen("ws", "http", 1); // ws://host -> http://host, wss:// -> https://
-    let mut req = reqwest::Client::new().get(format!("{http}/ice"));
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
-    let servers = req
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Vec<IceServer>>()
-        .await?;
-    Ok(servers)
 }

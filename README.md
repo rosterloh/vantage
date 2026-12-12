@@ -92,10 +92,11 @@ gst-inspect-1.0 webrtcbin                       # should print element details
 
 The coordinator hands ICE servers to peers. A public STUN server is used by
 default. For the relay path (when no direct connection is possible) a TURN server
-is required — for the PoC, the metered.ca free tier or a self-hosted `coturn`, both
-with static credentials. The coordinator reads `VANTAGE_TURN_URL`,
-`VANTAGE_TURN_USER`, and `VANTAGE_TURN_PASS` (see the table below) and serves them
-over `/ice`.
+is required: the metered.ca free tier or a self-hosted `coturn`. Only robots get
+the relay (`/ice?robot=<id>`); operators get STUN only. With
+`VANTAGE_TURN_SECRET` (coturn `use-auth-secret`) the coordinator mints one-hour
+credentials that the robot refreshes in the background; otherwise it serves the
+static `VANTAGE_TURN_USER` / `VANTAGE_TURN_PASS` pair.
 
 See **[docs/turn-setup.md](docs/turn-setup.md)** for full metered.ca and coturn-on-a-VPS
 setup, and the foundation plan for the forced-relay test.
@@ -152,10 +153,44 @@ RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-clien
 | Variable            | Default          | Purpose |
 |---------------------|------------------|---------|
 | `VANTAGE_BIND`      | `0.0.0.0:8080`   | Listen address. |
-| `VANTAGE_TURN_URL`  | _(unset)_        | TURN server URL; when set, added to the ICE config handed to peers. |
-| `VANTAGE_TURN_USER` | _(unset)_        | TURN username (static credential for the PoC). |
-| `VANTAGE_TURN_PASS` | _(unset)_        | TURN credential. |
+| `VANTAGE_TURN_URL`  | _(unset)_        | TURN server URL; when set, offered to robots only. |
+| `VANTAGE_TURN_SECRET` | _(unset)_      | coturn `static-auth-secret`: mint time-limited TURN credentials. |
+| `VANTAGE_TURN_USER` | _(unset)_        | Static TURN username, used when no secret is set. |
+| `VANTAGE_TURN_PASS` | _(unset)_        | Static TURN credential. |
 | `VANTAGE_COORDINATOR_TOKEN` | _(unset)_ | Shared bearer token (see [Security](#security) below). |
+
+## Operator control
+
+Each session carries two operator→robot data channels, and the message kind picks
+the channel (`ControlMsg` in `vantage-protocol`):
+
+- `control`, unreliable and unordered, for continuous teleop (`Move`,
+  `KeepAlive`). The newest command wins and the robot's watchdog covers loss.
+- `command`, reliable and ordered, for commands that need delivery and a reply.
+  Each is answered with a `CommandResult` carrying the command's sequence number.
+  `Stop` (Space in the client) holds the neutral command for every operator, on
+  every path, until a `Resume` (R): teleop is ignored meanwhile, and teleop the
+  sender sent before the stop is discarded even if it arrives after.
+
+The robot drops a command sent on `control` and teleop sent on `command`.
+
+### Control lane through the coordinator
+
+A script, CI job or agent can send commands and read telemetry without WebRTC,
+over the client WebSocket (`/ws/client`, JSON):
+
+```json
+{"type":"command","robot":"robot-1","id":1,"cmd":"stop"}
+{"type":"command","robot":"robot-1","id":2,"cmd":"resume"}
+{"type":"subscribe_telemetry","robot":"robot-1"}
+```
+
+The coordinator relays them to the robot, which runs commands through the same
+dispatcher as the `command` channel and answers with
+`{"type":"command_result","robot":"robot-1","result":{"id":1,"result":{"Ok":null}}}`.
+Telemetry arrives as `{"type":"telemetry","robot":...,"info":{...}}` once a second.
+Teleop is not available on the lane. The lane is refused unless
+`VANTAGE_COORDINATOR_TOKEN` is set.
 
 ## SSH over WebRTC
 

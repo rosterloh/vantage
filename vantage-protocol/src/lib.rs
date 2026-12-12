@@ -7,7 +7,9 @@ pub mod signalling;
 pub mod telemetry;
 pub mod tunnel;
 
-pub use control::{CONTROL_LABEL, ControlEnvelope, ControlMsg};
+pub use control::{
+    COMMAND_LABEL, CONTROL_LABEL, Command, CommandResult, ControlEnvelope, ControlMsg, Teleop,
+};
 pub use fleet::FleetStats;
 pub use ids::{RobotId, SessionId};
 pub use tunnel::{SSH_CAPABILITY, SSH_LABEL};

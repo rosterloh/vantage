@@ -53,12 +53,13 @@ async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
             return;
         }
         let msg = if kind == "move" {
-            ControlMsg::Move {
+            vantage_protocol::Teleop::Move {
                 linear: 0.5,
                 angular: 0.0,
             }
+            .into()
         } else {
-            ControlMsg::KeepAlive
+            vantage_protocol::Teleop::KeepAlive.into()
         };
         if control_tx.send(msg).is_err() {
             return;

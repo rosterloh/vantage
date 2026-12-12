@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use vantage_protocol::ControlMsg;
 use vantage_protocol::codec;
 use vantage_protocol::signalling::{
     ClientMsg, DialReport, DialStage, DialTimings, IceServer, ServerMsg, Signal, default_ice,
 };
 use vantage_protocol::telemetry::DeviceInfo;
+use vantage_protocol::{CommandResult, ControlMsg};
 use vantage_signalling::peer::{Peer, PeerEvent, VideoFrame};
 use vantage_signalling::ws::{CoordinatorWs, CoordinatorWsRx, CoordinatorWsTx};
 
@@ -407,6 +407,14 @@ async fn run_answer_loop(
                     }
                     // Control is client->robot only; nothing arrives here.
                     Some(PeerEvent::Control(_)) => {}
+                    Some(PeerEvent::Command(bytes)) => match codec::decode::<CommandResult>(&bytes) {
+                        Ok(CommandResult { id, result: Ok(()) }) => tracing::info!("command {id} done"),
+                        Ok(CommandResult { id, result: Err(e) }) => {
+                            ui.status(&format!("command failed: {e}"));
+                            tracing::warn!("command {id} failed: {e}");
+                        }
+                        Err(e) => tracing::warn!("bad command result: {e}"),
+                    },
                     None => {}
                 }
             }
