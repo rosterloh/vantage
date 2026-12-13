@@ -681,8 +681,9 @@ async fn pinging_client_is_not_reaped() {
         other => panic!("expected RobotList, got {other:?}"),
     }
 
-    // And the robot must NOT have been told the client disconnected.
-    let nothing = tokio::time::timeout(Duration::from_millis(300), robot_rx.next()).await;
+    // And the robot must NOT have been told the client disconnected. Watch for less
+    // than the 300ms idle timeout: the client is silent from here on.
+    let nothing = tokio::time::timeout(Duration::from_millis(150), robot_rx.next()).await;
     assert!(
         nothing.is_err(),
         "robot unexpectedly received a message (ClientDisconnected?) for a pinging client"
