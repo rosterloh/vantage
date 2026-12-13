@@ -690,3 +690,175 @@ async fn pinging_client_is_not_reaped() {
 
     heartbeat.abort();
 }
+
+#[tokio::test]
+async fn ice_offers_turn_to_robots_only() {
+    use vantage_coordinator::turn::{Turn, TurnAuth};
+    use vantage_protocol::signalling::IceServer;
+    let state = Arc::new(
+        AppState::with_config(Duration::from_secs(15), Duration::from_secs(20), vec![]).with_turn(
+            Turn {
+                url: "turn:relay.example:3478".into(),
+                auth: TurnAuth::Secret("north".into()),
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    let get = |q: &'static str| async move {
+        reqwest::get(format!("http://{addr}/ice{q}"))
+            .await
+            .unwrap()
+            .json::<Vec<IceServer>>()
+            .await
+            .unwrap()
+    };
+    assert!(get("").await.is_empty(), "operators get no relay");
+    let robot = get("?robot=robot-1").await;
+    assert_eq!(robot.len(), 1);
+    let user = robot[0].username.as_deref().unwrap();
+    assert!(user.ends_with(":robot-1"), "{user}");
+}
+
+#[tokio::test]
+async fn control_lane_relays_command_and_result() {
+    use vantage_protocol::{Command, CommandResult};
+    let addr = spawn_server_with_auth().await;
+    let mut robot_ws = connect_with_token(addr, "/ws/robot", TEST_TOKEN).await;
+    send_json(&mut robot_ws, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut client_ws = connect_with_token(addr, "/ws/client", TEST_TOKEN).await;
+    // Sync point: the robot is registered once it is listed.
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    let _: ServerMsg = recv_json(&mut client_ws).await;
+
+    let robot = RobotId("robot-1".into());
+    send_json(
+        &mut client_ws,
+        &ClientMsg::Command {
+            robot: robot.clone(),
+            id: 7,
+            cmd: Command::Stop,
+        },
+    )
+    .await;
+    let from = match recv_json::<ServerMsg>(&mut robot_ws).await {
+        ServerMsg::Command {
+            from,
+            id: 7,
+            cmd: Command::Stop,
+        } => from,
+        other => panic!("expected Command, got {other:?}"),
+    };
+    let result = CommandResult {
+        id: 7,
+        result: Ok(()),
+    };
+    send_json(
+        &mut robot_ws,
+        &RobotMsg::CommandResult {
+            to: from,
+            result: result.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut client_ws).await,
+        ServerMsg::CommandResult { robot, result }
+    );
+
+    // The robot is told when the lane session ends.
+    drop(client_ws);
+    assert!(matches!(
+        recv_json::<ServerMsg>(&mut robot_ws).await,
+        ServerMsg::ClientDisconnected { .. }
+    ));
+}
+
+#[tokio::test]
+async fn control_lane_needs_coordinator_auth() {
+    let addr = spawn_server().await;
+    let mut robot_ws = connect(addr, "/ws/robot").await;
+    send_json(&mut robot_ws, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut client_ws = connect(addr, "/ws/client").await;
+    send_json(
+        &mut client_ws,
+        &ClientMsg::SubscribeTelemetry {
+            robot: RobotId("robot-1".into()),
+        },
+    )
+    .await;
+    match recv_json::<ServerMsg>(&mut client_ws).await {
+        ServerMsg::Error { message } => assert!(message.contains("TOKEN"), "{message}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn control_lane_client_hears_when_the_robot_leaves() {
+    let addr = spawn_server_with_auth().await;
+    let mut robot_ws = connect_with_token(addr, "/ws/robot", TEST_TOKEN).await;
+    send_json(&mut robot_ws, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut client_ws = connect_with_token(addr, "/ws/client", TEST_TOKEN).await;
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    let _: ServerMsg = recv_json(&mut client_ws).await;
+
+    let robot = RobotId("robot-1".into());
+    send_json(
+        &mut client_ws,
+        &ClientMsg::SubscribeTelemetry {
+            robot: robot.clone(),
+        },
+    )
+    .await;
+    // Sync point: the robot has the subscription, so the lane is recorded.
+    let _: ServerMsg = recv_json(&mut robot_ws).await;
+    drop(robot_ws);
+    assert_eq!(
+        recv_json::<ServerMsg>(&mut client_ws).await,
+        ServerMsg::RobotDisconnected { robot }
+    );
+}
+
+#[tokio::test]
+async fn robot_cannot_answer_a_session_without_a_lane() {
+    use vantage_protocol::CommandResult;
+    let addr = spawn_server_with_auth().await;
+    let mut robot_ws = connect_with_token(addr, "/ws/robot", TEST_TOKEN).await;
+    send_json(&mut robot_ws, &RobotMsg::Register(robot_info("robot-1"))).await;
+    let mut client_ws = connect_with_token(addr, "/ws/client", TEST_TOKEN).await;
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    let _: ServerMsg = recv_json(&mut client_ws).await;
+    // Learn the client's session id by connecting media, then disconnect nothing.
+    send_json(
+        &mut client_ws,
+        &ClientMsg::Connect {
+            robot: RobotId("robot-1".into()),
+        },
+    )
+    .await;
+    let session = match recv_json::<ServerMsg>(&mut robot_ws).await {
+        ServerMsg::ClientConnected { session } => session,
+        other => panic!("expected ClientConnected, got {other:?}"),
+    };
+    let _connected: ServerMsg = recv_json(&mut client_ws).await;
+    send_json(
+        &mut robot_ws,
+        &RobotMsg::CommandResult {
+            to: session,
+            result: CommandResult {
+                id: 1,
+                result: Ok(()),
+            },
+        },
+    )
+    .await;
+    // Dropped: the next thing the client sees is its own ListRobots reply.
+    send_json(&mut client_ws, &ClientMsg::ListRobots).await;
+    assert!(matches!(
+        recv_json::<ServerMsg>(&mut client_ws).await,
+        ServerMsg::RobotList { .. }
+    ));
+}

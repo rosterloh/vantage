@@ -4,36 +4,44 @@ use slint::{
     ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, SharedString, StyledText, Weak,
 };
 use tokio::sync::mpsc;
-use vantage_protocol::ControlMsg;
 use vantage_protocol::telemetry::DeviceInfo;
+use vantage_protocol::{Command, ControlMsg, Teleop};
 use vantage_signalling::peer::VideoFrame;
 
 use crate::session::UiSink;
 
 slint::include_modules!();
 
-/// Map a pressed WASD key to a normalized teleop command and its on-screen
-/// label; other keys ⇒ None.
+/// Map a pressed WASD key to a normalized teleop command, or space to a stop
+/// command, with its on-screen label; other keys ⇒ None.
 fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
     let (linear, angular, label) = match text {
+        " " => return Some((Command::Stop.into(), "■ stop")),
+        "r" | "R" => return Some((Command::Resume.into(), "▶ resume")),
         "w" | "W" => (1.0, 0.0, "▲ forward"),
         "s" | "S" => (-1.0, 0.0, "▼ reverse"),
         "a" | "A" => (0.0, -1.0, "◀ left"),
         "d" | "D" => (0.0, 1.0, "▶ right"),
         _ => return None,
     };
-    Some((ControlMsg::Move { linear, angular }, label))
+    Some((Teleop::Move { linear, angular }.into(), label))
 }
 
 /// Wire keyboard teleop input and a 100 ms keepalive onto the control channel.
 /// A key press sends a directional Move; release sends a neutral stop; the
 /// keepalive beat keeps the robot watchdog armed during an idle hold.
 pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<ControlMsg>) {
+    // Key auto-repeat must not queue a command per repeat on the reliable channel.
+    let stop_held = std::rc::Rc::new(std::cell::Cell::new(false));
     {
         let tx = control_tx.clone();
         let weak = ui.as_weak();
+        let stop_held = stop_held.clone();
         ui.on_key_pressed_text(move |text| {
             if let Some((msg, label)) = key_to_move(&text) {
+                if matches!(msg, ControlMsg::Command(_)) && stop_held.replace(true) {
+                    return;
+                }
                 let _ = tx.send(msg);
                 if let Some(ui) = weak.upgrade() {
                     ui.set_drive_text(label.into());
@@ -45,10 +53,14 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         let tx = control_tx.clone();
         let weak = ui.as_weak();
         ui.on_key_released_text(move |_| {
-            let _ = tx.send(ControlMsg::Move {
-                linear: 0.0,
-                angular: 0.0,
-            });
+            stop_held.set(false);
+            let _ = tx.send(
+                Teleop::Move {
+                    linear: 0.0,
+                    angular: 0.0,
+                }
+                .into(),
+            );
             if let Some(ui) = weak.upgrade() {
                 ui.set_drive_text("idle".into());
             }
@@ -61,7 +73,7 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(100),
         move || {
-            let _ = control_tx.send(ControlMsg::KeepAlive);
+            let _ = control_tx.send(Teleop::KeepAlive.into());
         },
     );
 }
@@ -120,9 +132,13 @@ mod tests {
     fn wasd_maps_to_move_and_label() {
         let (msg, label) = key_to_move("w").unwrap();
         assert!(
-            matches!(msg, ControlMsg::Move { linear, angular } if linear == 1.0 && angular == 0.0)
+            matches!(msg, ControlMsg::Teleop(Teleop::Move { linear, angular }) if linear == 1.0 && angular == 0.0)
         );
         assert_eq!(label, "▲ forward");
+        assert_eq!(
+            key_to_move(" ").unwrap().0,
+            ControlMsg::Command(Command::Stop)
+        );
         assert!(key_to_move("x").is_none());
     }
 

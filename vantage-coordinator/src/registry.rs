@@ -44,6 +44,10 @@ impl Registry {
         }
     }
 
+    pub fn contains(&self, id: &RobotId) -> bool {
+        self.robots.contains_key(id)
+    }
+
     pub fn remove(&mut self, id: &RobotId) {
         self.robots.remove(id);
     }
