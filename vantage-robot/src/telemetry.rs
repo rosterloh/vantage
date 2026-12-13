@@ -8,8 +8,11 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new() -> Self {
+        let mut sys = System::new();
+        // Baseline so the first sample's CPU usage is a delta, not 0% or a since-boot average.
+        sys.refresh_cpu_usage();
         Self {
-            sys: System::new_all(),
+            sys,
             components: Components::new_with_refreshed_list(),
         }
     }
@@ -50,5 +53,18 @@ mod tests {
         let mut s = Sampler::new();
         let info = s.sample();
         assert!(info.mem_total_mb > 0, "total memory should be discoverable");
+    }
+
+    #[test]
+    fn first_sample_after_new_is_a_real_reading() {
+        let mut s = Sampler::new();
+        assert!(!s.sys.cpus().is_empty(), "new() should take a CPU baseline");
+        // Keep one core busy past the minimum interval so the delta is non-zero.
+        let start = std::time::Instant::now();
+        while start.elapsed() <= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+            std::hint::black_box(0u64);
+        }
+        let cpu = s.sample().cpu_percent;
+        assert!(cpu > 0.0 && cpu <= 100.0, "cpu_percent = {cpu}");
     }
 }
