@@ -12,4 +12,4 @@ pub use control::{
 };
 pub use fleet::FleetStats;
 pub use ids::{RobotId, SessionId};
-pub use tunnel::{SSH_CAPABILITY, SSH_LABEL};
+pub use tunnel::{SSH_CAPABILITY, SSH_LABEL, tunnel_capability, tunnel_label, tunnel_name};

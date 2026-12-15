@@ -22,15 +22,15 @@ use crate::peer::{
     PeerEvent, RawFrame, configure_ice, create_offer, parse_sdp, wire_data_channel, wire_inbound,
     wire_local_ice,
 };
-use crate::tunnel::{self, SshTunnelConfig};
+use crate::tunnel::{self, SessionTunnels, TunnelConfig};
 
 /// Each live consumer's latest GCC estimate (bit/s, 0 = none yet). The shared
 /// encoder runs at the lowest, so no consumer's link is overdriven (#68).
 type Estimates =
     std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicU32>>>>;
 
-/// Live SSH tunnel tasks for one consumer; aborted when the consumer is removed.
-type Tunnels = std::sync::Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>;
+/// Live tunnel tasks for one consumer; aborted when the consumer is removed.
+type Tunnels = std::sync::Arc<std::sync::Mutex<SessionTunnels>>;
 
 /// The single shared capture/encode engine. Owns the pipeline, the `rtptee`
 /// fan-out point, and the raw pre-encode frame channel. Built (and PLAYed) once
@@ -50,8 +50,8 @@ pub struct RobotMedia {
     raw_frames_rx: tokio::sync::Mutex<mpsc::Receiver<RawFrame>>,
     /// Set when the host pushes the frames (`VANTAGE_VIDEO_SOURCE=ros`).
     input: Option<FrameInput>,
-    /// SSH tunnels; `None` (the default) closes every operator-created channel.
-    ssh: Option<SshTunnelConfig>,
+    /// Tunnel allowlist; empty (the default) closes every operator-created channel.
+    tunnels: std::sync::Arc<TunnelConfig>,
 }
 
 impl RobotMedia {
@@ -200,7 +200,7 @@ impl RobotMedia {
             ice_servers: std::sync::Mutex::new(ice_servers.to_vec()),
             raw_frames_rx: tokio::sync::Mutex::new(raw_frames_rx),
             input,
-            ssh: None,
+            tunnels: Default::default(),
         })
     }
 
@@ -210,9 +210,10 @@ impl RobotMedia {
         *self.ice_servers.lock().unwrap() = ice_servers;
     }
 
-    /// Accept operator-created `ssh` channels and bridge each to `cfg.target`.
-    pub fn with_ssh(mut self, cfg: Option<SshTunnelConfig>) -> Self {
-        self.ssh = cfg;
+    /// Accept operator-created `tunnel:<name>` channels (and the legacy `ssh`)
+    /// for the endpoints in `cfg`, bridging each to that endpoint's fixed target.
+    pub fn with_tunnels(mut self, cfg: TunnelConfig) -> Self {
+        self.tunnels = std::sync::Arc::new(cfg);
         self
     }
 
@@ -361,9 +362,9 @@ impl RobotMedia {
             .context("create-data-channel(command) returned null")?;
         wire_inbound(&command_dc, &tx, PeerEvent::Command);
 
-        // Operator-created channels (SSH tunnels) arrive here; anything else is closed.
+        // Operator-created channels (tunnels) arrive here; anything else is closed.
         let tunnels = Tunnels::default();
-        wire_operator_channels(&webrtcbin, &session, self.ssh.clone(), &tunnels);
+        wire_operator_channels(&webrtcbin, &session, self.tunnels.clone(), &tunnels);
 
         // Offer on the first buffer pushed to webrtcbin, not on `on-negotiation-needed`:
         // that can fire before the sink pad has caps, giving an offer with no m-lines
@@ -449,7 +450,7 @@ impl RobotMedia {
             .retain(|e| !std::sync::Arc::ptr_eq(e, &gcc_bps));
         apply_lowest_estimate(&self.enc, &self.estimates);
         forwarder.abort();
-        // Drop every SSH connection riding on this session.
+        // Drop every tunnelled connection riding on this session.
         tunnels.lock().unwrap().abort_all();
         let pipeline = self.pipeline.clone();
         let rtptee = self.rtptee.clone();
@@ -703,21 +704,22 @@ fn control_dc_options() -> gst::Structure {
 }
 
 /// Handle channels the operator creates on this session. Only reliable, ordered
-/// `ssh` channels are accepted, and only when SSH is enabled and the session is
-/// under its channel cap; each one is bridged to the configured target (never a
-/// destination the operator chooses). Everything else is closed.
+/// channels naming an allowlisted tunnel (`tunnel:<name>`, or the legacy `ssh`)
+/// are accepted, and only while that endpoint is under its per-session channel
+/// cap; each one is bridged to the endpoint's configured target (never a
+/// destination the operator chooses). Everything else is closed and logged.
 fn wire_operator_channels(
     webrtcbin: &gst::Element,
     session: &SessionId,
-    ssh: Option<SshTunnelConfig>,
+    cfg: std::sync::Arc<TunnelConfig>,
     tunnels: &Tunnels,
 ) {
     // Captured now: `on-data-channel` fires on a GStreamer thread with no runtime.
     let rt = match tokio::runtime::Handle::try_current() {
         Ok(rt) => Some(rt),
-        Err(_) if ssh.is_none() => None,
+        Err(_) if cfg.is_empty() => None,
         Err(_) => {
-            tracing::warn!("no tokio runtime for {session}; SSH tunnels unavailable");
+            tracing::warn!("no tokio runtime for {session}; tunnels unavailable");
             None
         }
     };
@@ -726,48 +728,45 @@ fn wire_operator_channels(
     webrtcbin.connect("on-data-channel", false, move |vals| {
         let dc = vals[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap();
         let label = dc.label().map(|l| l.to_string()).unwrap_or_default();
-        let (Some(cfg), Some(rt)) = (&ssh, &rt) else {
-            tracing::warn!("closing operator channel '{label}' from {session}: SSH disabled");
+        let Some(rt) = &rt else {
+            tracing::warn!("closing operator channel '{label}' from {session}: tunnels disabled");
             dc.close();
             return None;
         };
-        if label != vantage_protocol::SSH_LABEL {
-            tracing::warn!("closing unexpected operator channel '{label}' from {session}");
+        let Some(ep) = cfg.endpoint_for_label(&label) else {
+            tracing::warn!("closing operator channel '{label}' from {session}: not an allowed tunnel");
             dc.close();
             return None;
-        }
+        };
+        let name = &ep.name;
         if !tunnel::is_reliable_ordered(&dc) {
-            tracing::warn!("closing unreliable/unordered ssh channel from {session}");
-            dc.close();
-            return None;
-        }
-        let mut set = tunnels.lock().unwrap();
-        while set.try_join_next().is_some() {}
-        if set.len() >= cfg.max_channels {
-            tracing::warn!(
-                "closing ssh channel from {session}: limit of {} reached",
-                cfg.max_channels
-            );
+            tracing::warn!("closing unreliable/unordered tunnel '{name}' channel from {session}");
             dc.close();
             return None;
         }
         let id = dc.id();
-        let (stream, pump) = tunnel::attach(dc, rt);
-        let target = cfg.target.clone();
-        let session = session.clone();
-        tracing::info!("ssh channel {id} opened by {session} -> {target}");
-        set.spawn_on(
+        let started = tunnels.lock().unwrap().try_spawn(ep, rt, || {
+            let (stream, pump) = tunnel::attach(dc.clone(), rt);
+            let (name, target, timeout) = (name.clone(), ep.target.clone(), ep.connect_timeout);
+            let session = session.clone();
+            tracing::info!("tunnel '{name}' channel {id} opened by {session} -> {target}");
             async move {
-                match tunnel::bridge_to_tcp(stream, &target).await {
+                match tunnel::bridge_to_tcp(stream, &target, timeout).await {
                     Ok((sent, received)) => tracing::info!(
-                        "ssh channel {id} for {session} closed ({sent} B to robot, {received} B to operator)"
+                        "tunnel '{name}' channel {id} for {session} closed ({sent} B to robot, {received} B to operator)"
                     ),
-                    Err(e) => tracing::warn!("ssh channel {id} for {session} ended: {e}"),
+                    Err(e) => tracing::warn!("tunnel '{name}' channel {id} for {session} ended: {e}"),
                 }
                 let _ = pump.await;
-            },
-            rt,
-        );
+            }
+        });
+        if !started {
+            tracing::warn!(
+                "closing tunnel '{name}' channel from {session}: limit of {} reached",
+                ep.max_channels
+            );
+            dc.close();
+        }
         None
     });
 }

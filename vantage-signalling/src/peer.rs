@@ -272,23 +272,31 @@ impl Peer {
         Ok(())
     }
 
-    /// Open an SSH tunnel channel to the robot and return it as a byte stream. Call
-    /// once the session is up (e.g. after `DataChannelOpen`): the SCTP association
-    /// already exists, so this needs no renegotiation. Writes before the channel
-    /// opens are buffered; the stream reads EOF if the robot refuses the channel.
+    /// Open an SSH tunnel channel (legacy `ssh` label) to the robot and return it
+    /// as a byte stream; see [`Peer::open_tunnel_channel`].
     pub fn open_ssh_channel(&self) -> Result<tokio::io::DuplexStream> {
+        self.open_channel(vantage_protocol::SSH_LABEL)
+    }
+
+    /// Open a `tunnel:<name>` channel to the robot and return it as a byte stream.
+    /// Call once the session is up (e.g. after `DataChannelOpen`): the SCTP
+    /// association already exists, so this needs no renegotiation. Writes before
+    /// the channel opens are buffered; the stream reads EOF if the robot refuses
+    /// the channel (unknown name, or that endpoint's channel cap reached).
+    pub fn open_tunnel_channel(&self, name: &str) -> Result<tokio::io::DuplexStream> {
+        self.open_channel(&vantage_protocol::tunnel_label(name))
+    }
+
+    fn open_channel(&self, label: &str) -> Result<tokio::io::DuplexStream> {
         let dc = self
             .webrtcbin
             .emit_by_name_with_values(
                 "create-data-channel",
-                &[
-                    vantage_protocol::SSH_LABEL.to_value(),
-                    None::<gst::Structure>.to_value(),
-                ],
+                &[label.to_value(), None::<gst::Structure>.to_value()],
             )
-            .context("create-data-channel(ssh) returned no value")?
+            .with_context(|| format!("create-data-channel({label}) returned no value"))?
             .get::<gst_webrtc::WebRTCDataChannel>()
-            .context("create-data-channel(ssh) returned null")?;
+            .with_context(|| format!("create-data-channel({label}) returned null"))?;
         let (stream, _pump) = crate::tunnel::attach(dc, &tokio::runtime::Handle::try_current()?);
         Ok(stream)
     }

@@ -208,8 +208,9 @@ Operators can SSH into a robot through the same WebRTC session that carries vide
 and telemetry, so `ssh`, `scp`, `rsync` and VS Code Remote work from anywhere the
 client can reach the robot (coordinator + STUN/TURN, or the mDNS LAN path).
 
-Each SSH connection gets its own reliable, ordered data channel labelled `ssh`.
-The robot bridges it to its own `sshd`; the client exposes it to OpenSSH as a
+SSH is one of the robot's [port tunnels](#port-tunnels), named `ssh`. Each SSH
+connection gets its own reliable, ordered data channel labelled `ssh` (an alias
+for `tunnel:ssh`). The robot bridges it to its own `sshd`; the client exposes it to OpenSSH as a
 `ProxyCommand`. SSH runs end to end, so authentication and encryption are plain
 OpenSSH: robot host keys, your user keys, `known_hosts`.
 
@@ -217,7 +218,7 @@ OpenSSH: robot host keys, your user keys, `known_hosts`.
 
 | Variable                   | Default        | Purpose |
 |----------------------------|----------------|---------|
-| `VANTAGE_SSH_ENABLE`       | _(unset)_      | `1` accepts SSH channels and advertises the `ssh` capability. |
+| `VANTAGE_SSH_ENABLE`       | _(unset)_      | `1` adds an `ssh` tunnel and advertises the `ssh` and `tunnel:ssh` capabilities. |
 | `VANTAGE_SSH_TARGET`       | `127.0.0.1:22` | Where tunnelled connections go. Fixed by the robot; operators cannot choose a destination. |
 | `VANTAGE_SSH_MAX_CHANNELS` | `4`            | Concurrent SSH connections allowed per operator session. |
 
@@ -245,6 +246,63 @@ every SSH connection that rode on it.
   the Vantage session id with each SSH channel open and close instead.
 - Bulk copies share the link with video. On thin or TURN-relayed links, expect
   `scp` to lower video quality.
+
+## Port tunnels
+
+Beyond SSH, a robot can expose other local TCP services (a web UI, Foxglove
+bridge, Prometheus, a debugger) over the same WebRTC session. Each one is a named
+entry in an allowlist the robot holds; the operator asks for a tunnel by name and
+the robot connects to the target it has configured for that name.
+
+**Robot** — `VANTAGE_TUNNELS` is a JSON array; unset or `[]` means no tunnels:
+
+```sh
+VANTAGE_TUNNELS='[
+  {"name": "foxglove", "target": "127.0.0.1:8765", "max_channels": 2},
+  {"name": "web",      "target": "127.0.0.1:8080", "connect_timeout_ms": 2000}
+]'
+```
+
+| Field                | Default | Meaning |
+|----------------------|---------|---------|
+| `name`               | —       | `a-z`, `0-9`, `-`, `_`. Channel label and capability are `tunnel:<name>`. |
+| `target`             | —       | `host:port` the robot connects each tunnel channel to. |
+| `max_channels`       | `4`     | Concurrent connections to this tunnel per operator session. |
+| `connect_timeout_ms` | `5000`  | How long the robot waits for the TCP connect to `target`. |
+
+`VANTAGE_SSH_*` adds an entry named `ssh` to the same list. Defining `ssh` in both
+places, a duplicate or invalid name, a target without a port, unknown fields or a
+zero cap/timeout stop the robot at startup instead of being ignored. The robot
+advertises `tunnel:<name>` for each entry in `RobotInfo::capabilities`.
+
+**Operator:**
+
+```sh
+vantage-client tunnel robot-1 foxglove:8765 web:8080
+```
+
+listens on `127.0.0.1:8765` and `127.0.0.1:8080`; each accepted TCP connection
+gets its own `tunnel:<name>` data channel to the robot. It refuses names the
+robot does not advertise, and exits when the WebRTC session ends, dropping
+every connection that rode on it. Port `0` picks a free port and prints it.
+
+**Security model:**
+
+- **Fixed targets.** The operator sends only a name; the address comes from the
+  robot's own config. A channel cannot name a host or port, so the robot is not
+  a pivot into its LAN.
+- **Opt-in.** Nothing is tunnelled until the robot's environment allowlists it.
+  A channel with an unknown name, or any other label, is closed at once and
+  logged with the session id.
+- **Per-session caps.** Each tunnel's `max_channels` is counted separately per
+  operator session, so one busy tunnel cannot use up another's budget. Over the
+  cap, the new channel is closed and logged.
+- **No added auth.** A tunnel is reachable by anyone who can open a WebRTC
+  session to the robot. Only allowlist services that authenticate on their own
+  (like `sshd`) or that you are happy to expose to every operator. Bind them to
+  loopback so the tunnel is the only way in.
+- The client listens on loopback only. Other users on the operator's machine can
+  still connect to those ports while the tunnel runs.
 
 ## Security
 
