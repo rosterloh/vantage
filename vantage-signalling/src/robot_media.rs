@@ -735,13 +735,13 @@ fn wire_operator_channels(
         };
         let Some(ep) = cfg.endpoint_for_label(&label) else {
             tracing::warn!("closing operator channel '{label}' from {session}: not an allowed tunnel");
-            dc.close();
+            tunnel::refuse(dc, rt);
             return None;
         };
         let name = &ep.name;
         if !tunnel::is_reliable_ordered(&dc) {
             tracing::warn!("closing unreliable/unordered tunnel '{name}' channel from {session}");
-            dc.close();
+            tunnel::refuse(dc, rt);
             return None;
         }
         let id = dc.id();
@@ -765,7 +765,7 @@ fn wire_operator_channels(
                 "closing tunnel '{name}' channel from {session}: limit of {} reached",
                 ep.max_channels
             );
-            dc.close();
+            tunnel::refuse(dc, rt);
         }
         None
     });
