@@ -1,6 +1,6 @@
 mod discovery;
 mod session;
-mod ssh_proxy;
+mod tunnels;
 mod ui;
 
 use std::sync::Arc;
@@ -72,17 +72,37 @@ fn main() -> anyhow::Result<()> {
     let _otel = vantage_observability::init("vantage-client");
 
     // `vantage-client ssh-proxy <robot>`: OpenSSH ProxyCommand mode (stdio tunnel).
+    // `vantage-client tunnel <robot> <name>:<local_port>...`: local listeners.
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("ssh-proxy") {
-        let Some(robot) = args.get(2).cloned() else {
-            anyhow::bail!("usage: vantage-client ssh-proxy <robot-id-or-name>");
+    let sub = args.get(1).map(String::as_str);
+    if let Some(sub @ ("ssh-proxy" | "tunnel")) = sub {
+        let usage = if sub == "ssh-proxy" {
+            "usage: vantage-client ssh-proxy <robot-id-or-name>"
+        } else {
+            "usage: vantage-client tunnel <robot-id-or-name> <name>:<local_port>..."
         };
+        let Some(robot) = args.get(2).cloned() else {
+            anyhow::bail!(usage);
+        };
+        let specs = args[3..]
+            .iter()
+            .map(|s| tunnels::parse_spec(s))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if sub == "ssh-proxy" && !specs.is_empty() || sub == "tunnel" && specs.is_empty() {
+            anyhow::bail!(usage);
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        let result = rt.block_on(ssh_proxy::run(coordinator_url(), robot));
+        let result = rt.block_on(async {
+            if sub == "ssh-proxy" {
+                tunnels::run_ssh_proxy(coordinator_url(), robot).await
+            } else {
+                tunnels::run_tunnels(coordinator_url(), robot, specs).await
+            }
+        });
         if let Err(e) = &result {
-            eprintln!("vantage-client ssh-proxy: {e:#}");
+            eprintln!("vantage-client {sub}: {e:#}");
         }
         // Exit without waiting on tokio's blocking stdin reader, which would
         // otherwise hold the runtime open until the next line of input.

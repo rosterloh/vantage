@@ -21,7 +21,7 @@ use vantage_protocol::signalling::{RobotInfo, RobotMsg, ServerMsg, default_ice};
 use vantage_protocol::{RobotId, SessionId};
 use vantage_signalling::peer::PeerEvent;
 use vantage_signalling::robot_media::{Consumer, RobotMedia};
-use vantage_signalling::tunnel::SshTunnelConfig;
+use vantage_signalling::tunnel::TunnelConfig;
 use vantage_signalling::ws::CoordinatorWs;
 
 use metrics::RobotMetrics;
@@ -46,17 +46,20 @@ async fn main() -> Result<()> {
         tracing::warn!("ICE fetch failed ({e}) — using STUN-only defaults until it succeeds");
         default_ice()
     });
-    // SSH tunnels are off unless VANTAGE_SSH_ENABLE is set; advertise them only then.
-    let ssh = SshTunnelConfig::from_env();
-    let mut capabilities = vec!["telemetry".to_string()];
-    if let Some(cfg) = &ssh {
+    // Tunnels are off unless VANTAGE_TUNNELS or VANTAGE_SSH_ENABLE allowlists
+    // some; only allowlisted ones are advertised. A bad list stops startup.
+    let tunnels = TunnelConfig::from_env()?;
+    for ep in tunnels.endpoints() {
         tracing::info!(
-            "SSH tunnels enabled -> {} (max {} per session)",
-            cfg.target,
-            cfg.max_channels
+            "tunnel '{}' enabled -> {} (max {} per session, connect timeout {:?})",
+            ep.name,
+            ep.target,
+            ep.max_channels,
+            ep.connect_timeout
         );
-        capabilities.push(vantage_protocol::SSH_CAPABILITY.into());
     }
+    let mut capabilities = vec!["telemetry".to_string()];
+    capabilities.extend(tunnels.capabilities());
     let robot_info = RobotInfo {
         id: id.clone(),
         name: std::env::var("VANTAGE_ROBOT_NAME").unwrap_or_else(|_| "Atlas".into()),
@@ -65,8 +68,8 @@ async fn main() -> Result<()> {
 
     // ONE shared capture/encode engine: camera → tee → encode-once → rtptee fan-out,
     // plus the raw pre-encode branch. Built (and PLAYed) once; encoder runs once.
-    // The same engine serves both the coordinator and LAN paths, so SSH applies to both.
-    let media = Arc::new(RobotMedia::new(&ice)?.with_ssh(ssh));
+    // The same engine serves both the coordinator and LAN paths, so tunnels apply to both.
+    let media = Arc::new(RobotMedia::new(&ice)?.with_tunnels(tunnels));
     // Minted TURN credentials expire: refresh in the background so adding a
     // consumer never waits on the coordinator.
     {

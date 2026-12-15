@@ -1,7 +1,7 @@
-//! End-to-end SSH tunnel over a real in-process WebRTC session: a robot
+//! End-to-end tunnels over a real in-process WebRTC session: a robot
 //! `RobotMedia` consumer and an operator `Peer` signal each other directly, the
-//! operator opens an `ssh` channel, and the robot bridges it to a local TCP echo
-//! server standing in for `sshd`. Also checks the connection metrics both sides
+//! operator opens an `ssh` or `tunnel:<name>` channel, and the robot bridges it to
+//! a local TCP echo server standing in for `sshd` or another service. Also checks the connection metrics both sides
 //! report over the same session.
 
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use vantage_protocol::SessionId;
 use vantage_signalling::peer::{Peer, PeerEvent};
 use vantage_signalling::robot_media::{Consumer, RobotMedia};
-use vantage_signalling::tunnel::SshTunnelConfig;
+use vantage_signalling::tunnel::{TunnelConfig, TunnelEndpoint};
 
 /// A TCP echo server; returns its address.
 async fn echo_server() -> String {
@@ -99,15 +99,44 @@ async fn connect(media: &RobotMedia) -> (Arc<Consumer>, Arc<Peer>) {
     (consumer, peer)
 }
 
+/// Robot media accepting exactly `endpoints`.
+fn media_with(endpoints: Vec<TunnelEndpoint>) -> RobotMedia {
+    RobotMedia::new(&[])
+        .expect("robot media builds")
+        .with_tunnels(TunnelConfig::new(endpoints).expect("valid tunnel config"))
+}
+
+/// Write `payload` and read it back through an echoing tunnel.
+async fn assert_echoes(stream: tokio::io::DuplexStream, payload: Vec<u8>) {
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let expected = payload.clone();
+    let writer = tokio::spawn(async move {
+        wr.write_all(&payload).await.unwrap();
+        wr
+    });
+    let mut got = vec![0u8; expected.len()];
+    tokio::time::timeout(Duration::from_secs(20), rd.read_exact(&mut got))
+        .await
+        .expect("echo returns within 20s")
+        .expect("read echoed bytes");
+    assert!(got == expected, "echoed bytes differ from what was sent");
+    drop(writer.await.unwrap());
+}
+
+/// A refused channel reads EOF.
+async fn assert_refused(mut stream: tokio::io::DuplexStream) {
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buf))
+        .await
+        .expect("robot closes the channel within 20s")
+        .expect("read succeeds");
+    assert_eq!(n, 0, "a refused channel reads EOF");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ssh_channel_round_trips_bytes_through_robot_bridge() {
     let target = echo_server().await;
-    let media = RobotMedia::new(&[])
-        .expect("robot media builds")
-        .with_ssh(Some(SshTunnelConfig {
-            target,
-            max_channels: 4,
-        }));
+    let media = media_with(vec![TunnelEndpoint::new("ssh", target)]);
     let (_consumer, peer) = connect(&media).await;
 
     let stream = peer.open_ssh_channel().expect("ssh channel created");
@@ -134,13 +163,60 @@ async fn ssh_channel_is_refused_when_disabled() {
     let media = RobotMedia::new(&[]).expect("robot media builds");
     let (_consumer, peer) = connect(&media).await;
 
-    let mut stream = peer.open_ssh_channel().expect("ssh channel created");
-    let mut buf = [0u8; 16];
-    let n = tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buf))
+    assert_refused(peer.open_ssh_channel().expect("ssh channel created")).await;
+    assert_refused(peer.open_tunnel_channel("ssh").expect("channel created")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_tunnels_reach_their_own_targets_and_others_are_refused() {
+    let (web, ssh) = (echo_server().await, echo_server().await);
+    let media = media_with(vec![
+        TunnelEndpoint::new("web", web),
+        TunnelEndpoint::new("ssh", ssh),
+    ]);
+    let (_consumer, peer) = connect(&media).await;
+
+    assert_echoes(
+        peer.open_tunnel_channel("web").unwrap(),
+        b"GET / HTTP/1.0\r\n\r\n".to_vec(),
+    )
+    .await;
+    // `tunnel:ssh` and the legacy `ssh` label reach the same endpoint.
+    assert_echoes(
+        peer.open_tunnel_channel("ssh").unwrap(),
+        b"SSH-2.0-a".to_vec(),
+    )
+    .await;
+    assert_echoes(peer.open_ssh_channel().unwrap(), b"SSH-2.0-b".to_vec()).await;
+    // Not allowlisted: closed at once. The session itself stays usable.
+    assert_refused(peer.open_tunnel_channel("db").unwrap()).await;
+    assert_echoes(
+        peer.open_tunnel_channel("web").unwrap(),
+        b"still up".to_vec(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_cap_applies_per_endpoint() {
+    let (one, other) = (echo_server().await, echo_server().await);
+    let mut capped = TunnelEndpoint::new("one", one);
+    capped.max_channels = 1;
+    let media = media_with(vec![capped, TunnelEndpoint::new("other", other)]);
+    let (_consumer, peer) = connect(&media).await;
+
+    let first = peer.open_tunnel_channel("one").unwrap();
+    let (mut rd, mut wr) = tokio::io::split(first);
+    wr.write_all(b"hold").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(20), rd.read_exact(&mut buf))
         .await
-        .expect("robot closes the channel within 20s")
-        .expect("read succeeds");
-    assert_eq!(n, 0, "a refused channel reads EOF");
+        .expect("first channel echoes")
+        .unwrap();
+
+    // `one` is at its cap of 1; `other` is unaffected.
+    assert_refused(peer.open_tunnel_channel("one").unwrap()).await;
+    assert_echoes(peer.open_tunnel_channel("other").unwrap(), b"free".to_vec()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
