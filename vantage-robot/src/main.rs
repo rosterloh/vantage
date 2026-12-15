@@ -147,13 +147,30 @@ async fn main() -> Result<()> {
 
     // LAN fast path: direct signalling listener + mDNS advertisement, independent of
     // the coordinator so an offline LAN client can still discover and connect.
-    let direct_port = discovery::serve_direct(media.clone(), stop).await?;
     // Checked here so a typo stops the robot instead of advertising everything.
     let addrs = vantage_signalling::interfaces::from_env()?;
-    let _mdns = match discovery::advertise(&robot_info, direct_port, &addrs) {
-        Ok(daemon) => Some(daemon),
-        Err(e) => {
-            tracing::warn!("mDNS advertise failed: {e}");
+    let _mdns = match discovery::DirectAuth::from_env() {
+        Some(auth) => {
+            if matches!(auth, discovery::DirectAuth::Open) {
+                tracing::warn!(
+                    "VANTAGE_DIRECT_INSECURE set — direct LAN path is UNAUTHENTICATED: \
+                     anyone on the network can teleop this robot and open its tunnels"
+                );
+            }
+            let direct_port = discovery::serve_direct(media.clone(), stop, auth).await?;
+            match discovery::advertise(&robot_info, direct_port, &addrs) {
+                Ok(daemon) => Some(daemon),
+                Err(e) => {
+                    tracing::warn!("mDNS advertise failed: {e}");
+                    None
+                }
+            }
+        }
+        None => {
+            tracing::warn!(
+                "VANTAGE_DIRECT_SECRET not set — direct LAN path and mDNS advert are off \
+                 (set VANTAGE_DIRECT_INSECURE=1 to run it unauthenticated)"
+            );
             None
         }
     };
