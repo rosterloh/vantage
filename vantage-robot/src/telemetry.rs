@@ -7,14 +7,14 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    pub fn new() -> Self {
-        let mut sys = System::new();
+    pub fn new() -> Result<Self, sysinfo::Error> {
+        let mut sys = System::new()?;
         // Baseline so the first sample's CPU usage is a delta, not 0% or a since-boot average.
         sys.refresh_cpu_usage();
-        Self {
+        Ok(Self {
             sys,
-            components: Components::new_with_refreshed_list(),
-        }
+            components: Components::new_with_refreshed_list()?,
+        })
     }
 
     pub fn sample(&mut self) -> DeviceInfo {
@@ -40,7 +40,8 @@ impl Sampler {
             mem_used_mb: self.sys.used_memory() / (1024 * 1024),
             mem_total_mb: self.sys.total_memory() / (1024 * 1024),
             temps,
-            uptime_s: System::uptime(),
+            // 0 when unreadable, as sysinfo 0.39 reported it.
+            uptime_s: System::uptime().unwrap_or(0),
         }
     }
 }
@@ -50,14 +51,14 @@ mod tests {
     use super::*;
     #[test]
     fn sample_reports_nonzero_total_memory() {
-        let mut s = Sampler::new();
+        let mut s = Sampler::new().unwrap();
         let info = s.sample();
         assert!(info.mem_total_mb > 0, "total memory should be discoverable");
     }
 
     #[test]
     fn first_sample_after_new_is_a_real_reading() {
-        let mut s = Sampler::new();
+        let mut s = Sampler::new().unwrap();
         assert!(!s.sys.cpus().is_empty(), "new() should take a CPU baseline");
         // Keep one core busy past the minimum interval so the delta is non-zero.
         let start = std::time::Instant::now();

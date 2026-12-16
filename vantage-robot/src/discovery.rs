@@ -116,7 +116,7 @@ async fn handle_direct_client(
     let mut control = crate::control::Control::new(stop);
     control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
-    let mut sampler = Sampler::new();
+    let mut sampler = Sampler::new()?;
     let metrics = crate::metrics::RobotMetrics::new();
     let mut watchdog_tick = tokio::time::interval(Duration::from_millis(100));
     let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));

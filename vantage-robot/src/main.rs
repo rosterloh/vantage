@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
     // Robot-wide Stop latch, shared by the coordinator, lane and LAN paths.
     let stop = control::StopLatch::default();
     let mut control = control::Control::new(stop.clone());
-    let mut sampler = Sampler::new();
+    let mut sampler = Sampler::new()?;
     let metrics = RobotMetrics::new();
 
     // Shared, session-tagged event channel: every Consumer forwards its PeerEvents
