@@ -40,4 +40,4 @@ tracing-opentelemetry = "0.34.0"
 # contains #719.
 [patch.crates-io]
 rclrs = { git = "https://github.com/rosterloh/ros2_rust", rev = "43532f7fad12c53d18827f9ded192f11a0261a0c" }
-rosidl_runtime_rs = { git = "https://github.com/rosterloh/rosidl_runtime_rs", rev = "2311b51c7e5efb882790adb3c1c8f9349a7a1118" }
+rosidl_runtime_rs = { git = "https://github.com/rosterloh/rosidl_runtime_rs", rev = "175cfe97e9508ce953c8ca5ff5fa81add666b521" }

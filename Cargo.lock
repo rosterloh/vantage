@@ -4966,7 +4966,7 @@ dependencies = [
 [[package]]
 name = "rosidl_runtime_rs"
 version = "0.7.0"
-source = "git+https://github.com/rosterloh/rosidl_runtime_rs?rev=2311b51c7e5efb882790adb3c1c8f9349a7a1118#2311b51c7e5efb882790adb3c1c8f9349a7a1118"
+source = "git+https://github.com/rosterloh/rosidl_runtime_rs?rev=175cfe97e9508ce953c8ca5ff5fa81add666b521#175cfe97e9508ce953c8ca5ff5fa81add666b521"
 dependencies = [
  "cfg-if",
  "rustflags",
