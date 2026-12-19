@@ -2,6 +2,9 @@
 //! WebSocket so a client can connect peer-to-peer when the coordinator is
 //! unreachable. The direct path reuses the shared `RobotMedia` engine and applies
 //! the same teleop watchdog as the coordinator path — no safety regression offline.
+//!
+//! The direct path has no coordinator to vouch for callers, so the robot checks a
+//! shared secret on the WebSocket upgrade itself (see `DirectAuth`).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -16,25 +19,83 @@ use vantage_protocol::discovery::{MDNS_SERVICE_TYPE, advert_txt};
 use vantage_protocol::signalling::{ClientMsg, RobotInfo, ServerMsg};
 use vantage_signalling::peer::PeerEvent;
 use vantage_signalling::robot_media::RobotMedia;
-use vantage_signalling::ws::PeerWs;
+use vantage_signalling::ws::{PeerWs, Unauthorized};
 
 use crate::telemetry::Sampler;
 
+/// Who may open a direct LAN session.
+pub enum DirectAuth {
+    /// Callers must present `Authorization: Bearer <secret>`.
+    Secret(String),
+    /// Anyone on the network may connect (explicit opt-out).
+    Open,
+}
+
+impl std::fmt::Debug for DirectAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Secret(_) => f.write_str("Secret(<redacted>)"),
+            Self::Open => f.write_str("Open"),
+        }
+    }
+}
+
+impl DirectAuth {
+    /// `VANTAGE_DIRECT_SECRET` requires that secret. Without it the direct path is
+    /// off (None) unless `VANTAGE_DIRECT_INSECURE=1` opts into an open one.
+    pub fn from_env() -> Option<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if let Some(secret) = get("VANTAGE_DIRECT_SECRET").filter(|s| !s.is_empty()) {
+            return Some(Self::Secret(secret));
+        }
+        get("VANTAGE_DIRECT_INSECURE")
+            .is_some_and(|v| v != "0" && !v.is_empty())
+            .then_some(Self::Open)
+    }
+}
+
 /// Bind the direct signalling listener on an ephemeral port and spawn its accept
 /// loop. Returns the bound port for the mDNS SRV record.
-pub async fn serve_direct(media: Arc<RobotMedia>, stop: crate::control::StopLatch) -> Result<u16> {
+pub async fn serve_direct(
+    media: Arc<RobotMedia>,
+    stop: crate::control::StopLatch,
+    auth: DirectAuth,
+) -> Result<u16> {
     let listener = TcpListener::bind("0.0.0.0:0")
         .await
         .context("bind direct signalling listener")?;
     let port = listener.local_addr()?.port();
+    tracing::info!("direct LAN signalling listener on port {port} ({auth:?})");
+    let auth = Arc::new(auth);
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
-                    let (media, stop) = (media.clone(), stop.clone());
+                    let (media, stop, auth) = (media.clone(), stop.clone(), auth.clone());
                     tokio::spawn(async move {
                         tracing::info!("direct client connecting from {addr}");
-                        if let Err(e) = handle_direct_client(media, stop, stream).await {
+                        // Authenticate before a consumer (and its data channels) exists.
+                        let ws = match &*auth {
+                            DirectAuth::Secret(secret) => {
+                                PeerWs::accept_with_secret(stream, secret).await
+                            }
+                            DirectAuth::Open => PeerWs::accept(stream).await,
+                        };
+                        let ws = match ws {
+                            Ok(ws) => ws,
+                            Err(e) if e.is::<Unauthorized>() => {
+                                tracing::warn!("direct client {addr} rejected: {e}");
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!("direct client {addr} handshake failed: {e}");
+                                return;
+                            }
+                        };
+                        if let Err(e) = handle_direct_client(media, stop, ws).await {
                             tracing::warn!("direct client {addr} ended: {e}");
                         }
                     });
@@ -47,7 +108,6 @@ pub async fn serve_direct(media: Arc<RobotMedia>, stop: crate::control::StopLatc
             }
         }
     });
-    tracing::info!("direct LAN signalling listener on port {port}");
     Ok(port)
 }
 
@@ -88,9 +148,8 @@ pub fn advertise(info: &RobotInfo, port: u16, addrs: &[IpAddr]) -> Result<Servic
 async fn handle_direct_client(
     media: Arc<RobotMedia>,
     stop: crate::control::StopLatch,
-    stream: tokio::net::TcpStream,
+    ws: PeerWs,
 ) -> Result<()> {
-    let ws = PeerWs::accept(stream).await?;
     let (mut tx, mut rx) = ws.split();
 
     // Unique session id per direct peer (a counter, so concurrent clients never collide).
@@ -169,4 +228,100 @@ async fn handle_direct_client(
     media.remove_consumer(consumer);
     tracing::warn!("safe-state entered: {session} (disconnect)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use vantage_protocol::signalling::{Signal, default_ice};
+    use vantage_signalling::ws::CoordinatorWs;
+
+    fn auth(vars: &[(&str, &str)]) -> Option<DirectAuth> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        DirectAuth::from_lookup(|k| vars.get(k).cloned())
+    }
+
+    #[test]
+    fn unset_secret_disables_the_direct_path() {
+        assert!(auth(&[]).is_none());
+        assert!(auth(&[("VANTAGE_DIRECT_SECRET", "")]).is_none());
+        assert!(auth(&[("VANTAGE_DIRECT_INSECURE", "0")]).is_none());
+    }
+
+    #[test]
+    fn insecure_opt_out_opens_it_and_a_secret_wins() {
+        assert!(matches!(
+            auth(&[("VANTAGE_DIRECT_INSECURE", "1")]),
+            Some(DirectAuth::Open)
+        ));
+        let both = auth(&[
+            ("VANTAGE_DIRECT_SECRET", "s3cret"),
+            ("VANTAGE_DIRECT_INSECURE", "1"),
+        ]);
+        assert!(matches!(both, Some(DirectAuth::Secret(s)) if s == "s3cret"));
+    }
+
+    #[test]
+    fn debug_never_prints_the_secret() {
+        let dbg = format!("{:?}", DirectAuth::Secret("s3cret".into()));
+        assert!(!dbg.contains("s3cret"), "{dbg}");
+    }
+
+    /// First message the robot sends a direct client; it offers straight away.
+    async fn first_signal(url: &str, secret: Option<&str>) -> Signal {
+        let ws = CoordinatorWs::connect_with_token(url, secret)
+            .await
+            .expect("upgrade accepted");
+        let (_tx, mut rx) = ws.split();
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv::<ServerMsg>())
+            .await
+            .expect("robot offers within 5s");
+        match msg {
+            Ok(Some(ServerMsg::Signal { signal, .. })) => signal,
+            other => panic!("expected a signal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_path_needs_the_secret_before_it_offers() {
+        let media = Arc::new(RobotMedia::new(&default_ice()).expect("robot media builds"));
+        let secret = DirectAuth::Secret("s3cret".into());
+        let port = serve_direct(media.clone(), Default::default(), secret)
+            .await
+            .unwrap();
+        let url = format!("ws://127.0.0.1:{port}");
+
+        // Refused at the upgrade: no socket, so no offer and no data channels.
+        for presented in [None, Some("wrong")] {
+            let err = CoordinatorWs::connect_with_token(&url, presented)
+                .await
+                .err()
+                .expect("upgrade refused");
+            assert!(err.to_string().contains("401"), "{presented:?}: {err:#}");
+        }
+
+        assert!(matches!(
+            first_signal(&url, Some("s3cret")).await,
+            Signal::Offer { .. }
+        ));
+        media.shutdown();
+    }
+
+    #[tokio::test]
+    async fn insecure_direct_path_offers_without_a_secret() {
+        let media = Arc::new(RobotMedia::new(&default_ice()).expect("robot media builds"));
+        let port = serve_direct(media.clone(), Default::default(), DirectAuth::Open)
+            .await
+            .unwrap();
+        let url = format!("ws://127.0.0.1:{port}");
+        assert!(matches!(
+            first_signal(&url, None).await,
+            Signal::Offer { .. }
+        ));
+        media.shutdown();
+    }
 }

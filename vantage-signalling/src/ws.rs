@@ -2,8 +2,11 @@ use anyhow::Result;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::{StatusCode, header::AUTHORIZATION};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, accept_async, connect_async, tungstenite::Message,
+    MaybeTlsStream, WebSocketStream, accept_async, accept_hdr_async, connect_async,
+    tungstenite::Message,
 };
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -26,8 +29,8 @@ impl CoordinatorWs {
     }
 
     /// Connect presenting `Authorization: Bearer <token>` when a token is given
-    /// (the coordinator's VANTAGE_COORDINATOR_TOKEN). None connects plain — for
-    /// open coordinators and the direct LAN path.
+    /// (the coordinator's VANTAGE_COORDINATOR_TOKEN, or the robot's
+    /// VANTAGE_DIRECT_SECRET on the LAN path). None connects plain.
     pub async fn connect_with_token(url: &str, token: Option<&str>) -> Result<Self> {
         let (inner, _resp) = connect_async(auth_request(url, token)?).await?;
         Ok(Self { inner })
@@ -113,11 +116,55 @@ pub struct PeerWsRx {
     stream: SplitStream<ServerWsStream>,
 }
 
+/// The caller's `Authorization: Bearer` secret was missing or wrong. The upgrade
+/// was refused with 401, so no WebSocket exists.
+#[derive(Debug, thiserror::Error)]
+#[error("missing or wrong secret")]
+pub struct Unauthorized;
+
 impl PeerWs {
     /// Complete the WebSocket handshake on an accepted TCP connection.
     pub async fn accept(stream: TcpStream) -> Result<Self> {
         let inner = accept_async(stream).await?;
         Ok(Self { inner })
+    }
+
+    /// Like `accept`, but refuse the upgrade with 401 unless the request carries
+    /// `Authorization: Bearer <secret>`. Fails with `Unauthorized` on a refusal.
+    pub async fn accept_with_secret(stream: TcpStream, secret: &str) -> Result<Self> {
+        // tungstenite's Callback trait fixes this signature.
+        #[allow(clippy::result_large_err)]
+        let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            let presented = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            match presented {
+                Some(p)
+                    if vantage_protocol::auth::constant_time_eq(
+                        p.as_bytes(),
+                        secret.as_bytes(),
+                    ) =>
+                {
+                    Ok(resp)
+                }
+                _ => {
+                    let mut reject = ErrorResponse::new(None);
+                    *reject.status_mut() = StatusCode::UNAUTHORIZED;
+                    Err(reject)
+                }
+            }
+        };
+        match accept_hdr_async(stream, check).await {
+            Ok(inner) => Ok(Self { inner }),
+            Err(tokio_tungstenite::tungstenite::Error::Http(r))
+                if r.status() == StatusCode::UNAUTHORIZED =>
+            {
+                Err(Unauthorized.into())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn split(self) -> (PeerWsTx, PeerWsRx) {
@@ -159,5 +206,38 @@ mod tests {
     fn auth_request_without_token_has_no_header() {
         let req = auth_request("ws://localhost:8080/ws/robot", None).unwrap();
         assert!(req.headers().get("authorization").is_none());
+    }
+
+    /// Dial a one-shot `accept_with_secret` listener presenting `presented`.
+    async fn dial(secret: &str, presented: Option<&str>) -> (Result<()>, Result<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let secret = secret.to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            PeerWs::accept_with_secret(stream, &secret).await.map(drop)
+        });
+        let client = CoordinatorWs::connect_with_token(&url, presented)
+            .await
+            .map(drop);
+        (server.await.unwrap(), client)
+    }
+
+    #[tokio::test]
+    async fn accept_with_secret_admits_the_right_secret() {
+        let (server, client) = dial("s3cret", Some("s3cret")).await;
+        server.expect("server accepts");
+        client.expect("client connects");
+    }
+
+    #[tokio::test]
+    async fn accept_with_secret_refuses_wrong_or_missing_secret() {
+        for presented in [Some("wrong"), Some("s3cre"), Some(""), None] {
+            let (server, client) = dial("s3cret", presented).await;
+            let err = server.expect_err("server must refuse");
+            assert!(err.is::<Unauthorized>(), "{presented:?}: {err:#}");
+            let err = client.expect_err("client must not get a socket");
+            assert!(err.to_string().contains("401"), "{presented:?}: {err:#}");
+        }
     }
 }

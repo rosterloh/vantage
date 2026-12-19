@@ -151,16 +151,13 @@ async fn require_auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     match presented {
-        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {
+        Some(token)
+            if vantage_protocol::auth::constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
+        {
             next.run(req).await
         }
         _ => axum::http::StatusCode::UNAUTHORIZED.into_response(),
     }
-}
-
-/// Comparison time must not depend on where the first mismatching byte is.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(serde::Deserialize)]

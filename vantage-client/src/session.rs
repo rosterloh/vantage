@@ -166,7 +166,7 @@ async fn via_mdns(ui: &dyn UiSink) -> Result<Link> {
         target.name, target.addr
     ));
 
-    let ws = CoordinatorWs::connect(&format!("ws://{}", target.addr)).await?;
+    let ws = discovery::connect(&target).await?;
     let (mut tx, mut rx) = ws.split();
     let mut stage = DialStage::RobotSelected;
     let mut timings = DialTimings::default();

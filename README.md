@@ -321,6 +321,32 @@ coordinator logs a warning at startup in this case. See
 [.env.example](.env.example) for setup, including a note on rotating TURN
 credentials that were ever served by an unauthenticated `/ice` endpoint.
 
+### Direct LAN path auth
+
+The mDNS LAN fast path skips the coordinator, so the robot checks callers itself.
+Set the same secret on the robot and on each operator's client:
+
+| Variable                  | Where           | Purpose |
+|---------------------------|-----------------|---------|
+| `VANTAGE_DIRECT_SECRET`   | robot, client   | Shared secret. The client sends it as `Authorization: Bearer <secret>` on the direct WS upgrade; the robot compares it in constant time. |
+| `VANTAGE_DIRECT_INSECURE` | robot           | `1` runs the direct path with no secret. Only for an isolated bench network. |
+
+Generate a secret with `openssl rand -hex 32`. A missing or wrong secret gets
+`401` on the upgrade, before the robot creates a peer, so no teleop, command or
+tunnel channel can open. The robot logs the caller's address, never the secret.
+
+**Unset by default means off.** With no `VANTAGE_DIRECT_SECRET` and no
+`VANTAGE_DIRECT_INSECURE=1`, the robot opens no direct listener and sends no mDNS
+advert. It logs a warning and serves only the coordinator path.
+
+Limits:
+
+- The direct socket is plain `ws://`, so the secret crosses the LAN unencrypted
+  on every dial. Anyone who can sniff that network can capture and replay it.
+  Treat it as a guard against casual access, not against an attacker on the LAN.
+- One secret per robot is shared by all operators: rotating it means updating
+  every client, and the robot cannot tell operators apart.
+
 ### DoS hardening
 
 - **Message size cap** — WS messages/frames are capped at 64 KiB

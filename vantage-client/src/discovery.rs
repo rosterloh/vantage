@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use vantage_protocol::discovery::{MDNS_SERVICE_TYPE, robot_from_txt};
+use vantage_signalling::ws::CoordinatorWs;
 
 /// A robot discovered on the LAN, with its direct signalling endpoint.
 pub struct Discovered {
@@ -52,4 +53,20 @@ pub async fn discover(timeout: Duration) -> Result<Vec<Discovered>> {
     }
     let _ = daemon.shutdown();
     Ok(found)
+}
+
+/// Open the direct signalling socket to a discovered robot, presenting
+/// `VANTAGE_DIRECT_SECRET` (the robot's own secret) when set.
+pub async fn connect(target: &Discovered) -> Result<CoordinatorWs> {
+    let secret = std::env::var("VANTAGE_DIRECT_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
+    CoordinatorWs::connect_with_token(&format!("ws://{}", target.addr), secret.as_deref())
+        .await
+        .with_context(|| {
+            format!(
+                "direct connect to {} (a 401 means VANTAGE_DIRECT_SECRET is missing or wrong)",
+                target.id
+            )
+        })
 }

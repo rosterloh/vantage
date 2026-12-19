@@ -157,7 +157,7 @@ async fn via_mdns(robot: &str, mode: Mode) -> Result<()> {
         .find(|r| r.id == robot || r.name == robot)
         .with_context(|| format!("robot '{robot}' not found on the LAN via mDNS"))?;
     tracing::info!("mDNS: discovered {} at {}", target.id, target.addr);
-    let ws = CoordinatorWs::connect(&format!("ws://{}", target.addr)).await?;
+    let ws = discovery::connect(&target).await?;
     let peer = Arc::new(Peer::new(&default_ice())?);
     let (tx, rx) = ws.split();
     drive(peer, tx, rx, mode).await
