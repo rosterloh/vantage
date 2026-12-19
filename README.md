@@ -359,6 +359,11 @@ Limits:
   (`PEER_IDLE_TIMEOUT`, well above the robot's 5s heartbeat) is treated as dead
   and torn down, freeing its registry/session/peer entries.
 
+## Changelog
+
+Each pull request adds a fragment to `changelog.d/` instead of editing
+`CHANGELOG.md`; see `changelog.d/README.md`.
+
 ## Observability (OpenTelemetry → Grafana)
 
 All three binaries emit structured **logs**, **metrics**, and **traces** through
