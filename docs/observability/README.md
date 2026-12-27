@@ -59,7 +59,8 @@ to the coordinator in its `DialReport` (`timings`), and both sides record:
 A slow `offer` stage points at the coordinator or robot; slow `ice`/`dtls` at the
 network path. The coordinator only sees dials that went through it, while the
 client's own metrics also include LAN (`path=lan`) dials. A dial waits up to 5 s
-for the first frame before it reports.
+for the first frame before it reports; a session that ends before that reports
+nothing.
 
 While streaming, the client samples webrtcbin stats every 2 s and the robot
 samples each viewer every second:

@@ -77,6 +77,8 @@ pub struct PeerMarks {
     /// Peer connection `connected`: ICE and DTLS both done.
     pub dtls_connected: Option<std::time::Instant>,
     pub first_frame: Option<std::time::Instant>,
+    /// The `command` data channel can carry commands.
+    pub command_open: Option<std::time::Instant>,
 }
 
 type Marks = Arc<tokio::sync::watch::Sender<PeerMarks>>;
@@ -152,6 +154,7 @@ impl Peer {
         let control_slot = peer.control_channel.clone();
         let command_slot = peer.command_channel.clone();
         let data_slot = peer.data_channel.clone();
+        let marks = peer.marks.clone();
         peer.webrtcbin
             .connect("on-data-channel", false, move |vals| {
                 let dc = vals[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap();
@@ -162,7 +165,16 @@ impl Peer {
                     *control_slot.lock().unwrap() = Some(dc);
                 } else if label == COMMAND_LABEL {
                     wire_inbound(&dc, &tx2, PeerEvent::Command);
-                    *command_slot.lock().unwrap() = Some(dc);
+                    *command_slot.lock().unwrap() = Some(dc.clone());
+                    let m = marks.clone();
+                    dc.connect("on-open", false, move |_| {
+                        mark(&m, |p| &mut p.command_open);
+                        None
+                    });
+                    // It may have opened before the handler was connected.
+                    if dc.ready_state() == gst_webrtc::WebRTCDataChannelState::Open {
+                        mark(&marks, |p| &mut p.command_open);
+                    }
                 } else {
                     *data_slot.lock().unwrap() = Some(dc.clone());
                     wire_data_channel(&dc, &tx2);
@@ -330,6 +342,17 @@ impl Peer {
         tokio::time::timeout(limit, rx.wait_for(|m| m.first_frame.is_some()))
             .await
             .is_ok_and(|r| r.is_ok())
+    }
+
+    /// Wait until the `command` channel is open; returns when it opened. Never
+    /// returns if the robot does not offer that channel.
+    pub async fn wait_command_open(&self) -> std::time::Instant {
+        let mut rx = self.marks.subscribe();
+        let opened = rx.wait_for(|m| m.command_open.is_some()).await;
+        match opened.ok().and_then(|m| m.command_open) {
+            Some(at) => at,
+            None => std::future::pending().await,
+        }
     }
 
     /// Cumulative video RTP counters for this peer's inbound stream.

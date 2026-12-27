@@ -4,6 +4,8 @@ export component AppWindow inherits Window {
     in property <styled-text> telemetry-text: @markdown("waiting for telemetry…");
     in property <string> status-text: "starting…";
     in property <string> drive-text: "idle";
+    // Why the last key was not sent as pressed; empty when there is nothing to say.
+    in property <string> input-text;
     in property <string> stop-text: "Software stop: unknown";
     // Teleop key events, forwarded to Rust for mapping (WASD → Move, release → neutral, Space → Stop, R → Resume).
     callback key-pressed-text(string);
@@ -43,6 +45,7 @@ export component AppWindow inherits Window {
                         Text { text: root.status-text; color: white; font-size: 14px; }
                         Text { text: root.stop-text; color: white; font-size: 14px; }
                         Text { text: "Drive: " + root.drive-text; color: white; font-size: 13px; }
+                        if root.input-text != "": Text { text: root.input-text; color: white; font-size: 14px; }
                     }
                 }
             }

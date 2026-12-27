@@ -188,6 +188,13 @@ the channel (`ControlMsg` in `vantage-protocol`):
 
 The robot drops a command sent on `control` and teleop sent on `command`.
 
+The client sends only keys pressed after the `command` channel opened. A `Resume` or
+movement key pressed earlier is dropped, and the client says it was not sent; a
+movement key still held when the channel opens does nothing until it is released
+and pressed again. An early `Stop` is the exception: it is sent as soon as the
+channel opens. If the connection fails or ends first, the client says the `Stop`
+was not sent.
+
 ### Software stop
 
 While the software stop is latched, `vantage-robot` ignores teleop from every
@@ -213,7 +220,7 @@ Limits:
 
 The headless client (`VANTAGE_HEADLESS=1`, `VANTAGE_CONTROL=move`) logs the same
 state; set `VANTAGE_CONTROL_RESUME=1` to make it send one `Resume` before its
-moves.
+moves. It sends nothing until the `command` channel is open.
 
 ### Control lane through the coordinator
 

@@ -1,4 +1,5 @@
 mod discovery;
+mod input;
 mod session;
 mod tunnels;
 mod ui;
@@ -6,19 +7,20 @@ mod ui;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use input::Input;
 use session::{UiSink, run_session, stop_text};
 use slint::ComponentHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use ui::{AppWindow, SlintSink};
 use vantage_protocol::telemetry::DeviceInfo;
-use vantage_protocol::{Command, ControlMsg};
+use vantage_protocol::{Command, Teleop};
 use vantage_signalling::peer::VideoFrame;
 
 fn coordinator_url() -> String {
     std::env::var("VANTAGE_COORDINATOR").unwrap_or_else(|_| "ws://localhost:8080".into())
 }
 
-fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<ControlMsg>) {
+fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<Input>) {
     let coord = coordinator_url();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -32,13 +34,14 @@ fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<Cont
 }
 
 /// Headless control driver for display-less verification. Env-controlled so the
-/// harness can exercise the robot watchdog without a window:
+/// harness can exercise the robot watchdog without a window. Nothing is sent until
+/// the command channel opens (`open`):
 ///   VANTAGE_CONTROL=move|keepalive  — what to send every 100ms (default: nothing)
 ///   VANTAGE_CONTROL_STOP_MS=<n>     — stop sending after n ms (simulate staleness
-///                                     while staying connected)
+///                                     while staying connected), counted from then
 ///   VANTAGE_CONTROL_RESUME=1        — send one Resume first; the robot starts with
 ///                                     its software stop latched and ignores moves
-async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
+async fn headless_control(control_tx: mpsc::UnboundedSender<Input>, open: &Notify) {
     let kind = match std::env::var("VANTAGE_CONTROL") {
         Ok(k) if k == "move" || k == "keepalive" => k,
         _ => return, // no control input in this run
@@ -46,9 +49,19 @@ async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
     let stop_after = std::env::var("VANTAGE_CONTROL_STOP_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
-    if std::env::var("VANTAGE_CONTROL_RESUME").is_ok_and(|v| v != "0" && !v.is_empty())
-        && control_tx.send(Command::Resume.into()).is_err()
-    {
+    let resume = std::env::var("VANTAGE_CONTROL_RESUME").is_ok_and(|v| v != "0" && !v.is_empty());
+    drive_headless(control_tx, open, &kind, stop_after, resume).await
+}
+
+async fn drive_headless(
+    control_tx: mpsc::UnboundedSender<Input>,
+    open: &Notify,
+    kind: &str,
+    stop_after: Option<u64>,
+    resume: bool,
+) {
+    open.notified().await;
+    if resume && control_tx.send(Input::now(Command::Resume)).is_err() {
         return;
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -60,15 +73,14 @@ async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
             return;
         }
         let msg = if kind == "move" {
-            vantage_protocol::Teleop::Move {
+            Teleop::Move {
                 linear: 0.5,
                 angular: 0.0,
             }
-            .into()
         } else {
-            vantage_protocol::Teleop::KeepAlive.into()
+            Teleop::KeepAlive
         };
-        if control_tx.send(msg).is_err() {
+        if control_tx.send(Input::now(msg)).is_err() {
             return;
         }
         elapsed += 100;
@@ -117,18 +129,20 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
 
-    let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (control_tx, control_rx) = mpsc::unbounded_channel::<Input>();
 
     // Headless mode for display-less verification (CI / sandboxes).
     if std::env::var("VANTAGE_HEADLESS").is_ok_and(|v| v != "0" && !v.is_empty()) {
         let sink = Arc::new(LogSink {
             frames: AtomicU64::new(0),
+            open: Notify::new(),
         });
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
         return rt.block_on(async move {
-            tokio::spawn(headless_control(control_tx));
+            let open = sink.clone();
+            tokio::spawn(async move { headless_control(control_tx, &open.open).await });
             run_session(coordinator_url(), sink, control_rx).await
         });
     }
@@ -143,6 +157,8 @@ fn main() -> anyhow::Result<()> {
 
 struct LogSink {
     frames: AtomicU64,
+    /// Notified when operator input can reach the robot.
+    open: Notify,
 }
 impl UiSink for LogSink {
     fn frame(&self, frame: VideoFrame) {
@@ -164,5 +180,13 @@ impl UiSink for LogSink {
     }
     fn status(&self, text: &str) {
         tracing::info!("status: {text}");
+    }
+    fn input_note(&self, note: &'static str) {
+        if !note.is_empty() {
+            tracing::warn!("operator input: {note}");
+        }
+    }
+    fn input_open(&self) {
+        self.open.notify_one();
     }
 }
