@@ -26,6 +26,7 @@ futures-util = "0.3.34"
 rclrs = { version = "0.8", optional = true }
 ros-env = { version = "0.3", optional = true }
 rosidl_runtime_rs = { version = "0.7", optional = true }
+libc = { version = "0.2", optional = true }
 
 [features]
-ros = ["dep:rclrs", "dep:ros-env", "dep:rosidl_runtime_rs"]
+ros = ["dep:rclrs", "dep:ros-env", "dep:rosidl_runtime_rs", "dep:libc"]

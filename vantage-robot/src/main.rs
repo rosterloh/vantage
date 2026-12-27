@@ -29,6 +29,17 @@ use telemetry::Sampler;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(feature = "ros")]
+    {
+        use futures_util::FutureExt;
+        // Caught so a panic takes the same way out; `run` has dropped its locals by then.
+        ros::exit(std::panic::AssertUnwindSafe(run()).catch_unwind().await)
+    }
+    #[cfg(not(feature = "ros"))]
+    run().await
+}
+
+async fn run() -> Result<()> {
     let _otel = vantage_observability::init("vantage-robot");
 
     let coord =
@@ -121,7 +132,7 @@ async fn main() -> Result<()> {
     // else drains the raw (pre-encode) branch into ~/image_raw. recv_raw_frame locks
     // one receiver, so exactly one drain owns it.
     #[cfg(feature = "ros")]
-    let _ros = ros::start(&media, &metrics)?;
+    ros::start(&media, &metrics)?;
     #[cfg(not(feature = "ros"))]
     {
         anyhow::ensure!(
