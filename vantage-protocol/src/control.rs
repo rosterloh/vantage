@@ -23,13 +23,16 @@ pub enum Teleop {
 pub enum Command {
     /// Hold the neutral command for every operator, on every path, until a
     /// `Resume`. Teleop the sender sent before the stop is discarded even if it
-    /// arrives afterwards.
+    /// arrives afterwards. A software stop: it only blocks teleop sent through
+    /// vantage. The robot also starts in this state.
     Stop,
-    /// Clear a `Stop`; teleop acts again.
+    /// Clear a `Stop`, whoever sent it, or the stop the robot starts with; teleop
+    /// acts again.
     Resume,
 }
 
-/// The robot's answer to a `Command`; `id` is the command envelope's `seq`.
+/// The robot's answer to a `Command`; `id` is the command envelope's `seq`. `Ok`
+/// to a `Stop` means the stop is latched, not that the robot has stopped moving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResult {
     pub id: u64,

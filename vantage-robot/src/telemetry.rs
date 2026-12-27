@@ -17,7 +17,8 @@ impl Sampler {
         })
     }
 
-    pub fn sample(&mut self) -> DeviceInfo {
+    /// `stop_latched` is the software stop's state, sent along with every sample.
+    pub fn sample(&mut self, stop_latched: bool) -> DeviceInfo {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.components.refresh(false);
@@ -42,6 +43,7 @@ impl Sampler {
             temps,
             // 0 when unreadable, as sysinfo 0.39 reported it.
             uptime_s: System::uptime().unwrap_or(0),
+            stop_latched: Some(stop_latched),
         }
     }
 }
@@ -52,8 +54,10 @@ mod tests {
     #[test]
     fn sample_reports_nonzero_total_memory() {
         let mut s = Sampler::new().unwrap();
-        let info = s.sample();
+        let info = s.sample(true);
         assert!(info.mem_total_mb > 0, "total memory should be discoverable");
+        assert_eq!(info.stop_latched, Some(true));
+        assert_eq!(s.sample(false).stop_latched, Some(false));
     }
 
     #[test]
@@ -65,7 +69,7 @@ mod tests {
         while start.elapsed() <= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
             std::hint::black_box(0u64);
         }
-        let cpu = s.sample().cpu_percent;
+        let cpu = s.sample(true).cpu_percent;
         assert!(cpu > 0.0 && cpu <= 100.0, "cpu_percent = {cpu}");
     }
 }

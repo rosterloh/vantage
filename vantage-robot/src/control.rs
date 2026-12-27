@@ -2,15 +2,39 @@
 //! the coordinator control lane all go through it, so their rules can't diverge.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use tokio::sync::watch;
 use vantage_protocol::{Command, CommandResult, ControlEnvelope, ControlMsg, SessionId, Teleop};
 
 use crate::safety::{Admit, Freshness, Watchdog};
 
-/// Robot-wide stop, shared by every path: set by `Stop`, cleared only by `Resume`.
-pub type StopLatch = Arc<AtomicBool>;
+/// Robot-wide software stop, shared by every path: set by `Stop`, cleared only by
+/// `Resume`. Starts latched, so a restart never clears a stop.
+#[derive(Clone)]
+pub struct StopLatch(Arc<watch::Sender<bool>>);
+
+impl Default for StopLatch {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(true)))
+    }
+}
+
+impl StopLatch {
+    pub fn is_latched(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Wakes on every change after this call.
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+
+    fn set(&self, latched: bool) {
+        self.0
+            .send_if_modified(|cur| std::mem::replace(cur, latched) != latched);
+    }
+}
 
 pub struct Control {
     pub watchdog: Watchdog,
@@ -46,7 +70,7 @@ impl Control {
                 self.watchdog.feed(s, Instant::now());
                 // SAFETY GATE: only act while the session is live and the robot
                 // isn't stopped; otherwise hold the neutral command.
-                if self.watchdog.is_live(s) && !self.stop.load(Ordering::SeqCst) {
+                if self.watchdog.is_live(s) && !self.stop.is_latched() {
                     act_on_teleop(s, teleop);
                 }
             }
@@ -78,11 +102,11 @@ impl Control {
         // The PoC has no actuator: holding neutral means not acting on teleop.
         match cmd {
             Command::Stop => {
-                self.stop.store(true, Ordering::SeqCst);
+                self.stop.set(true);
                 tracing::warn!("stop from {s}: holding neutral for every operator until resume");
             }
             Command::Resume => {
-                self.stop.store(false, Ordering::SeqCst);
+                self.stop.set(false);
                 tracing::warn!("resume from {s}: teleop enabled");
             }
         }
@@ -119,11 +143,12 @@ mod tests {
     fn commands_are_refused_on_the_teleop_channel_and_vice_versa() {
         let s = SessionId("s".into());
         let mut c = Control::new(StopLatch::default());
+        c.stop.set(false);
         c.watchdog.arm(s.clone(), Instant::now());
         assert_eq!(c.on_command(&s, &env(1, Teleop::KeepAlive.into())), None);
         // Refused on the teleop channel: nothing fenced, nothing latched.
         c.on_teleop(&s, &env(2, Command::Stop.into()));
-        assert!(!c.stop.load(Ordering::SeqCst));
+        assert!(!c.stop.is_latched());
         assert_eq!(c.freshness.admit(&s, 3, 0, 0), Admit::Fresh);
     }
 
@@ -144,6 +169,7 @@ mod tests {
     #[test]
     fn stop_latches_every_path_until_resume() {
         let latch = StopLatch::default();
+        latch.set(false);
         let (mut lane, mut lan) = (Control::new(latch.clone()), Control::new(latch.clone()));
         lane.execute(&SessionId("lane".into()), 1, Command::Stop);
         // Another path's teleop keeps its watchdog fed but must not act.
@@ -161,8 +187,39 @@ mod tests {
             ),
         );
         assert!(lan.watchdog.is_live(&s));
-        assert!(latch.load(Ordering::SeqCst));
+        assert!(latch.is_latched());
         lan.execute(&s, 2, Command::Resume);
-        assert!(!latch.load(Ordering::SeqCst));
+        assert!(!latch.is_latched());
+    }
+
+    #[test]
+    fn starts_latched_until_a_resume() {
+        let latch = StopLatch::default();
+        assert!(latch.is_latched());
+        let mut c = Control::new(latch.clone());
+        c.execute(&SessionId("s".into()), 1, Command::Resume);
+        assert!(!latch.is_latched());
+    }
+
+    #[test]
+    fn second_operator_sees_the_first_ones_stop_and_can_resume_it() {
+        let latch = StopLatch::default();
+        latch.set(false);
+        let (mut first, mut second) = (Control::new(latch.clone()), Control::new(latch.clone()));
+        let mut second_changes = latch.subscribe();
+
+        first.on_command(&SessionId("a".into()), &env(1, Command::Stop.into()));
+        // Woken at once, and the telemetry this wake-up sends carries the stop.
+        assert!(second_changes.has_changed().unwrap());
+        assert!(*second_changes.borrow_and_update());
+        // Repeating the stop changes nothing, so it wakes nobody.
+        first.on_command(&SessionId("a".into()), &env(2, Command::Stop.into()));
+        assert!(!second_changes.has_changed().unwrap());
+
+        let mut first_changes = latch.subscribe();
+        second.on_command(&SessionId("b".into()), &env(1, Command::Resume.into()));
+        assert!(!latch.is_latched());
+        assert!(first_changes.has_changed().unwrap());
+        assert!(!*first_changes.borrow_and_update());
     }
 }

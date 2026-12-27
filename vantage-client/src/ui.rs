@@ -8,7 +8,7 @@ use vantage_protocol::telemetry::DeviceInfo;
 use vantage_protocol::{Command, ControlMsg, Teleop};
 use vantage_signalling::peer::VideoFrame;
 
-use crate::session::UiSink;
+use crate::session::{UiSink, stop_text};
 
 slint::include_modules!();
 
@@ -16,8 +16,8 @@ slint::include_modules!();
 /// command, with its on-screen label; other keys ⇒ None.
 fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
     let (linear, angular, label) = match text {
-        " " => return Some((Command::Stop.into(), "■ stop")),
-        "r" | "R" => return Some((Command::Resume.into(), "▶ resume")),
+        " " => return Some((Command::Stop.into(), "■ stop requested")),
+        "r" | "R" => return Some((Command::Resume.into(), "▶ resume requested")),
         "w" | "W" => (1.0, 0.0, "▲ forward"),
         "s" | "S" => (-1.0, 0.0, "▼ reverse"),
         "a" | "A" => (0.0, -1.0, "◀ left"),
@@ -115,6 +115,11 @@ impl UiSink for SlintSink {
                 StyledText::from_markdown(&md).unwrap_or_else(|_| StyledText::from_plain_text(&md));
             ui.set_telemetry_text(text);
         });
+    }
+    fn stop_state(&self, latched: Option<bool>) {
+        let _ = self
+            .ui
+            .upgrade_in_event_loop(move |ui| ui.set_stop_text(stop_text(latched).into()));
     }
     fn status(&self, text: &str) {
         let text: SharedString = text.to_string().into();
