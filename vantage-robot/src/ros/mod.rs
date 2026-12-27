@@ -2,7 +2,13 @@
 //! `VANTAGE_VIDEO_SOURCE=ros` it subscribes to an image topic and feeds the
 //! pipeline; otherwise it publishes the camera's raw frames as `~/image_raw` +
 //! `~/camera_info`.
+//!
+//! ROS is never torn down. Fast DDS threads crash if the process runs its global
+//! destructors under them, and stopping them first can deadlock or crash inside
+//! Fast DDS 3.6.2. So the ROS handles are leaked and the process ends in [`exit`].
 
+use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,32 +26,43 @@ use vantage_signalling::robot_media::{FrameInput, FrameLayout, RobotMedia};
 use crate::convert::{camera_info_parts, image_parts, pixel_format};
 use crate::metrics::RobotMetrics;
 
-/// Holds the node and its subscription or publishers; dropping it unsubscribes.
-pub struct Bridge {
-    _node: Node,
-    _subscription: Option<Subscription<Image>>,
+/// End the process with the status `main` would have given, skipping global
+/// destructors and `atexit` handlers (see the module docs). `result` is what
+/// `run` returned, or its panic, which the panic hook has already reported.
+pub fn exit(result: std::thread::Result<Result<()>>) -> ! {
+    let status = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            // Not `eprintln!`, which panics if stderr is closed.
+            let _ = writeln!(std::io::stderr(), "Error: {e:?}");
+            1
+        }
+        Err(_) => 101,
+    };
+    let _ = std::io::stdout().flush();
+    // SAFETY: a null stream flushes every C stream (the ROS log file); `_exit`
+    // has no preconditions.
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        libc::_exit(status)
+    }
 }
 
 /// Create the node, wire it to `media` and spin it on its own thread so the
-/// tokio runtime is never blocked.
-pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<Bridge> {
+/// tokio runtime is never blocked. It runs until [`exit`].
+pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<()> {
     let executor = Context::default_from_env()?.create_basic_executor();
     let name = std::env::var("VANTAGE_CAMERA_NODE").unwrap_or_else(|_| "vantage_camera".into());
-    let node = executor.create_node(name.as_str())?;
-    let subscription = match media.frame_input() {
-        Some(input) => Some(subscribe(&node, input)?),
-        None => {
-            publish(&node, media.clone(), metrics.clone())?;
-            None
-        }
-    };
+    // Leaked, which keeps the ROS context alive even if a step below fails.
+    let node = ManuallyDrop::new(executor.create_node(name.as_str())?);
+    match media.frame_input() {
+        Some(input) => std::mem::forget(subscribe(&node, input)?),
+        None => publish(&node, media.clone(), metrics.clone())?,
+    }
     std::thread::Builder::new()
         .name("ros-spin".into())
         .spawn(move || spin(executor))?;
-    Ok(Bridge {
-        _node: node,
-        _subscription: subscription,
-    })
+    Ok(())
 }
 
 /// Spin until shutdown. A failed take is a spurious wake-up; other errors are
@@ -239,7 +256,7 @@ mod tests {
     #[tokio::main(worker_threads = 2)]
     async fn check_published_image() {
         let media = Arc::new(RobotMedia::new(&[]).unwrap());
-        let _bridge = start(&media, &RobotMetrics::new()).unwrap();
+        start(&media, &RobotMetrics::new()).unwrap();
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let _consumer = media.add_consumer(SessionId("live".into()), tx).unwrap();
 
