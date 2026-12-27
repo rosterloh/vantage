@@ -249,20 +249,10 @@ impl SessionTunnels {
     }
 }
 
-/// How long a refused channel stays up before the robot closes it.
-const REFUSE_DELAY: Duration = Duration::from_millis(200);
-
-/// Close a channel the operator just created, once its DCEP ack has gone out.
-/// Closing inside `on-data-channel` can beat webrtcbin's ack: the ack then fails
-/// and the channel never reaches Closed, so it keeps its SCTP stream id and
-/// swallows the next channel the operator opens on that id.
-// shortcut: fixed delay, as webrtcbin signals nothing when the ack is sent;
-// replace if it gains one or closes cleanly before the ack.
+/// Close a channel the operator just created, from a task so that it does not run
+/// inside webrtcbin's own open notification. The channel's ack must already be out.
 pub fn refuse(dc: gst_webrtc::WebRTCDataChannel, rt: &tokio::runtime::Handle) {
-    rt.spawn(async move {
-        tokio::time::sleep(REFUSE_DELAY).await;
-        dc.close();
-    });
+    rt.spawn(async move { dc.close() });
 }
 
 /// True when a channel delivers every byte in order — the only kind a byte
