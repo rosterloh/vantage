@@ -129,6 +129,10 @@ cargo test -p vantage-protocol -p vantage-coordinator
 # Everything (requires the GStreamer packages above):
 cargo build --workspace
 cargo test --workspace
+
+# The ROS 2 bridge, with ROS 2 Lyrical and Rust from pixi.toml (x86-64 Linux;
+# also requires the GStreamer packages above):
+pixi run cargo test -p vantage-robot --features ros
 ```
 
 ### With mise (optional)
