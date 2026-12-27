@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -25,7 +28,7 @@ jobs:
       # rtph264pay (good), webrtcbin (bad), x264enc (ugly), avdec_h264 (libav),
       # and libnice for webrtcbin ICE.
       # libfontconfig1-dev is required by slint (via yeslogic-fontconfig-sys) in vantage-client.
-      # The `ros` feature (rclrs) needs a sourced ROS 2 install and is left off here.
+      # The `ros` feature (rclrs) needs a ROS 2 install and has its own job below.
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -56,3 +59,41 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  ros:
+    name: vantage-robot --features ros (ROS 2 Lyrical)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # As above, less what only vantage-client needs.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-nice
+
+      # ROS 2 and Rust, pinned by pixi.lock.
+      - name: Set up Pixi
+        uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          cache: true
+
+      # The action can't see Pixi's rustc or ROS packages, so key on the lock file.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('pixi.lock') }}
+
+      - name: Clippy
+        run: pixi run -- cargo clippy -p vantage-robot --features ros --all-targets -- -D warnings
+
+      # Includes a live test: an Image published on a topic reaches the encoder.
+      - name: Test
+        run: pixi run -- cargo test -p vantage-robot --features ros

@@ -185,3 +185,106 @@ fn secs_nanos(t: std::time::SystemTime) -> (i32, u32) {
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     (d.as_secs().min(i32::MAX as u64) as i32, d.subsec_nanos())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    use tokio::sync::mpsc::error::TryRecvError;
+    use tokio::time::timeout;
+    use vantage_protocol::SessionId;
+    use vantage_protocol::signalling::Signal;
+    use vantage_signalling::peer::PeerEvent;
+
+    use super::*;
+
+    const CHILD: &str = "VANTAGE_ROS_LIVE_TEST_CHILD";
+    const PASSED: &str = "live image check passed";
+    /// Room for DDS discovery on a loaded CI runner.
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    /// The source, topic and discovery range come from the environment, which the
+    /// other tests share, so the check runs in a child process with its own.
+    #[test]
+    fn published_image_reaches_the_encoder() {
+        if std::env::var_os(CHILD).is_some() {
+            return check_published_image();
+        }
+        let topic = format!("/vantage_live_test_{}/image", std::process::id());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("ros::tests::published_image_reaches_the_encoder")
+            .env(CHILD, "1")
+            .env("VANTAGE_VIDEO_SOURCE", "ros")
+            .env("VANTAGE_ROS_IMAGE_TOPIC", topic)
+            .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Ends at PASSED, or at end of file if the child panics or crashes first.
+        let passed = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains(PASSED));
+        // Killed, not left to exit: the bridge's spin thread keeps Fast DDS running
+        // during process teardown, which sometimes crashes.
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(passed, "the child process failed; its output is above");
+    }
+
+    /// A consumer's offer waits for its first encoded buffer, so with a ROS source
+    /// it is sent only once an image has gone from the topic through the encoder.
+    #[tokio::main(worker_threads = 2)]
+    async fn check_published_image() {
+        let media = Arc::new(RobotMedia::new(&[]).unwrap());
+        let _bridge = start(&media, &RobotMetrics::new()).unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let _consumer = media.add_consumer(SessionId("live".into()), tx).unwrap();
+
+        // Never spun: publishing and graph queries don't need it.
+        let executor = Context::default_from_env().unwrap().create_basic_executor();
+        let node = executor.create_node("vantage_live_test").unwrap();
+        let topic = std::env::var("VANTAGE_ROS_IMAGE_TOPIC").unwrap();
+        let publisher = node.create_publisher::<Image>(topic.as_str()).unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(33));
+
+        timeout(DEADLINE, async {
+            while publisher.get_subscription_count().unwrap() == 0 {
+                tick.tick().await;
+            }
+        })
+        .await
+        .expect("the bridge never subscribed");
+        assert!(
+            matches!(events.try_recv(), Err(TryRecvError::Empty)),
+            "event before any image was published"
+        );
+
+        let image = Image {
+            width: 64,
+            height: 48,
+            encoding: "rgb8".into(),
+            step: 64 * 3,
+            data: Sequence::new(64 * 48 * 3),
+            ..Default::default()
+        };
+        // Repeats because the subscription is best effort.
+        let sdp = timeout(DEADLINE, async {
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event.expect("consumer is alive").1 {
+                        PeerEvent::LocalDescription(Signal::Offer { sdp }) => break sdp,
+                        _ => continue,
+                    },
+                    _ = tick.tick() => publisher.publish(&image).unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("no published image reached the encoder");
+        assert!(sdp.contains("m=video"), "{sdp}");
+        println!("{PASSED}");
+    }
+}

@@ -1,4 +1,5 @@
 /target
+/.pixi
 .claude/
 
 # Secrets — never commit real credentials (TURN creds, etc.)
