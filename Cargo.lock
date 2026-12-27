@@ -6647,6 +6647,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "libc",
  "mdns-sd",
  "rclrs",
  "reqwest",

@@ -337,9 +337,18 @@ impl Peer {
         get_stats(&self.webrtcbin).await.map(|s| rtp_stats(&s))
     }
 
-    /// Tear down the decode pipeline (sets it to Null).
+    /// Tear down the decode pipeline (sets it to Null). Never waits for ICE gathering:
+    /// if that is still running, the teardown finishes on its own thread.
     pub fn shutdown(&self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        if ice_gathered(&self.webrtcbin) {
+            let _ = self.pipeline.set_state(gst::State::Null);
+            return;
+        }
+        let (pipeline, webrtcbin) = (self.pipeline.clone(), self.webrtcbin.clone());
+        std::thread::spawn(move || {
+            close_webrtcbin(&webrtcbin);
+            let _ = pipeline.set_state(gst::State::Null);
+        });
     }
 }
 
@@ -347,8 +356,28 @@ impl Peer {
 /// side of a connection race.
 impl Drop for Peer {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        self.shutdown();
     }
+}
+
+fn ice_gathered(webrtcbin: &gst::Element) -> bool {
+    webrtcbin.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state")
+        == gst_webrtc::WebRTCICEGatheringState::Complete
+}
+
+/// Set a webrtcbin to Null once it has gathered its ICE candidates, or after 5 s.
+/// Blocks, so keep it off async threads.
+///
+/// GStreamer 1.28.0 to 1.28.7 can abort the process when a webrtcbin closes while it
+/// is still gathering (gstreamer!11758). Remove the wait once every robot and client
+/// runs 1.28.8 or newer.
+/// shortcut: gathering that outlasts the limit can still crash; only 1.28.8 fixes that.
+pub(crate) fn close_webrtcbin(webrtcbin: &gst::Element) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ice_gathered(webrtcbin) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = webrtcbin.set_state(gst::State::Null);
 }
 
 /// Ask webrtcbin for a stats snapshot; `f` runs on a GStreamer thread with it.

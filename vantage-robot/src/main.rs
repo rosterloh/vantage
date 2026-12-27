@@ -29,6 +29,17 @@ use telemetry::Sampler;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(feature = "ros")]
+    {
+        use futures_util::FutureExt;
+        // Caught so a panic takes the same way out; `run` has dropped its locals by then.
+        ros::exit(std::panic::AssertUnwindSafe(run()).catch_unwind().await)
+    }
+    #[cfg(not(feature = "ros"))]
+    run().await
+}
+
+async fn run() -> Result<()> {
     let _otel = vantage_observability::init("vantage-robot");
 
     let coord =
@@ -124,12 +135,14 @@ async fn main() -> Result<()> {
     // else drains the raw (pre-encode) branch into ~/image_raw. recv_raw_frame locks
     // one receiver, so exactly one drain owns it.
     #[cfg(feature = "ros")]
-    let _ros = {
+    {
         let limit = tokio::spawn(limit_held_stop(ShutdownSignal::new()?));
-        let ros = ros::start(&media, &metrics)?;
+        let started = ros::start(&media, &metrics);
+        // Awaited, so the limit cannot cut anything short after ROS setup.
         limit.abort();
-        ros
-    };
+        let _ = limit.await;
+        started?;
+    }
     #[cfg(not(feature = "ros"))]
     {
         anyhow::ensure!(
@@ -192,7 +205,7 @@ async fn main() -> Result<()> {
         biased;
         _ = shutdown.recv() => {
             tracing::info!("shutdown signal received during startup");
-            media.shutdown();
+            stop_media(media).await;
             return Ok(());
         }
         ws = CoordinatorWs::connect_with_token(&url, token.as_deref()) => ws,
@@ -205,7 +218,7 @@ async fn main() -> Result<()> {
             );
             shutdown.recv().await;
             tracing::info!("shutdown signal received (LAN-only mode)");
-            media.shutdown();
+            stop_media(media).await;
             return Ok(());
         }
     };
@@ -216,7 +229,7 @@ async fn main() -> Result<()> {
         );
         shutdown.recv().await;
         tracing::info!("shutdown signal received (LAN-only mode)");
-        media.shutdown();
+        stop_media(media).await;
         return Ok(());
     }
     tracing::info!("registered as {id}");
@@ -380,8 +393,16 @@ async fn main() -> Result<()> {
         shutdown.recv().await;
         tracing::info!("shutdown signal received (LAN-only mode)");
     }
-    media.shutdown();
+    stop_media(media).await;
     Ok(())
+}
+
+/// Stop the media engine off the async runtime: it can wait up to 5 s, and LAN
+/// sessions' watchdogs must keep running meanwhile.
+async fn stop_media(media: Arc<RobotMedia>) {
+    if let Err(e) = tokio::task::spawn_blocking(move || media.shutdown()).await {
+        tracing::error!("media shutdown failed: {e}");
+    }
 }
 
 /// Ctrl-C or SIGTERM. Once one exists, neither ends the process by itself, and
@@ -419,6 +440,7 @@ impl ShutdownSignal {
 async fn limit_held_stop(mut shutdown: ShutdownSignal) {
     shutdown.recv().await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    tracing::error!("ROS setup still running 5 s after a shutdown signal; exiting without it");
-    std::process::exit(1);
+    ros::exit(Ok(Err(anyhow::anyhow!(
+        "ROS setup still running 5 s after a shutdown signal; exiting without it"
+    ))))
 }

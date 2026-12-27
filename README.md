@@ -88,6 +88,9 @@ robot subscribes best-effort, depth 1, and streams the topic at its own size;
 `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `yuv422` and `yuv422_yuy2` are accepted.
 Nothing else has to give up the camera.
 
+A robot built with `ros` does not say goodbye on ROS when it stops: other nodes can
+list its topics for about 20 s, until DDS drops it.
+
 `VANTAGE_MAX_FPS` caps the streamed frame rate for any source. Frames are dropped
 before conversion and encoding, so a lower cap saves robot CPU as well as bandwidth.
 
