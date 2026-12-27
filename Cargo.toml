@@ -33,12 +33,17 @@ opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-semantic-conventions = "0.33.1"
 tracing-opentelemetry = "0.34.0"
 
-# vantage-robot's `ros` feature. rosterloh's ros2-rust branches: upstream plus
-# ros2_rust #719 (a failed take ends `spin`; a callback error leaves the wait set
-# unregistered under rmw_zenoh), #753 (every entity runs on every wake-up) and
-# #652 (sync callbacks run in place) with its `set_callback` deadlock fixed.
-# Pinned by rev because each rebuild rewrites the branch. Drop both once a
-# crates.io rclrs contains them.
+# vantage-robot's `ros` feature. rosterloh's ros2-rust forks. rclrs is upstream
+# main plus these fixes, not yet in a release:
+# - ros2_rust #719: a failed take no longer ends `spin`, and a callback error no
+#   longer leaves the wait set unregistered under rmw_zenoh.
+# - ros2_rust #753: a wake-up runs only the entities that are ready.
+# - ros2_rust #652: sync callbacks run in place, not on the async task queue.
+# - Fork only: subscription and worker service callbacks can replace themselves
+#   without deadlocking. #652 needs this for node subscriptions.
+# Pinned by rev because branches get rebuilt; a branch or tag in the fork must
+# still contain the rev, or GitHub may drop it. Drop both patches once a crates.io
+# rclrs has #719 and #753: vantage doesn't rely on #652 or the fork-only fixes.
 [patch.crates-io]
 rclrs = { git = "https://github.com/rosterloh/ros2_rust", rev = "cdee45962ebe652eda7a18e5a15f24b9f0666d7f" }
 rosidl_runtime_rs = { git = "https://github.com/rosterloh/rosidl_runtime_rs", rev = "175cfe97e9508ce953c8ca5ff5fa81add666b521" }
