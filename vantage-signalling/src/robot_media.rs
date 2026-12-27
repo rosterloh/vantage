@@ -19,8 +19,8 @@ use vantage_protocol::SessionId;
 use vantage_protocol::signalling::{IceServer, Signal};
 
 use crate::peer::{
-    PeerEvent, RawFrame, configure_ice, create_offer, parse_sdp, wire_data_channel, wire_inbound,
-    wire_local_ice,
+    PeerEvent, RawFrame, close_webrtcbin, configure_ice, create_offer, parse_sdp,
+    wire_data_channel, wire_inbound, wire_local_ice,
 };
 use crate::tunnel::{self, SessionTunnels, TunnelConfig};
 
@@ -471,7 +471,7 @@ impl RobotMedia {
                     (pipeline.clone(), queue.clone(), webrtcbin.clone());
                 let session = session.clone();
                 std::thread::spawn(move || {
-                    let _ = webrtcbin.set_state(gst::State::Null);
+                    close_webrtcbin(&webrtcbin);
                     let _ = queue.set_state(gst::State::Null);
                     let _ = pipeline.remove_many([&queue, &webrtcbin]);
                     tracing::debug!("consumer {session} torn down");
@@ -499,7 +499,17 @@ impl RobotMedia {
     }
 
     /// Set the pipeline to Null, releasing the camera device and encoder threads.
+    /// Blocks for up to 5 s while a session is still gathering ICE candidates, so call
+    /// it off the async runtime. Sessions past that stage are closed at once.
     pub fn shutdown(&self) {
+        // One thread each, so a slow close does not hold up the others.
+        std::thread::scope(|scope| {
+            for el in self.pipeline.children() {
+                if el.factory().is_some_and(|f| f.name() == "webrtcbin") {
+                    scope.spawn(move || close_webrtcbin(&el));
+                }
+            }
+        });
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -1337,5 +1347,80 @@ mod tests {
             .add_consumer(session, tx)
             .expect("second consumer builds");
         media.remove_consumer(c2);
+    }
+
+    /// Poll `done` until it holds; panics after `limit`.
+    fn wait_until(limit: std::time::Duration, what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + limit;
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn gathering(bin: &gst::Element) -> gst_webrtc::WebRTCICEGatheringState {
+        bin.property("ice-gathering-state")
+    }
+
+    /// Closing right after the offer, mid-gathering, must let gathering finish first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_early_waits_for_ice_gathering() {
+        let media = RobotMedia::new(&[]).expect("robot media builds");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let consumer = media
+            .add_consumer(SessionId("early".into()), tx)
+            .expect("consumer builds");
+        let bin = consumer.webrtcbin.clone();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+        assert!(matches!(
+            first,
+            Ok(Some((_, PeerEvent::LocalDescription(_))))
+        ));
+        media.remove_consumer(consumer);
+        wait_until(std::time::Duration::from_secs(8), "session closed", || {
+            bin.current_state() == gst::State::Null
+        });
+        assert_eq!(
+            gathering(&bin),
+            gst_webrtc::WebRTCICEGatheringState::Complete
+        );
+        media.shutdown();
+    }
+
+    /// Two sessions that never finish gathering cost one 5 s limit between them, and
+    /// do not keep a session that has finished open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_shares_one_gathering_limit() {
+        let media = std::sync::Arc::new(RobotMedia::new(&[]).expect("robot media builds"));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let consumer = media
+            .add_consumer(SessionId("ready".into()), tx)
+            .expect("consumer builds");
+        let ready = consumer.webrtcbin.clone();
+        wait_until(std::time::Duration::from_secs(5), "gathered", || {
+            gathering(&ready) == gst_webrtc::WebRTCICEGatheringState::Complete
+        });
+        // Never negotiated, so these never gather.
+        let stuck: Vec<_> = (0..2)
+            .map(|_| gst::ElementFactory::make("webrtcbin").build().unwrap())
+            .collect();
+        media.pipeline.add_many(&stuck).unwrap();
+        for bin in &stuck {
+            bin.sync_state_with_parent().unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let m = media.clone();
+        let shutdown = std::thread::spawn(move || m.shutdown());
+        wait_until(
+            std::time::Duration::from_secs(3),
+            "ready one closed",
+            || ready.current_state() == gst::State::Null,
+        );
+        assert!(stuck.iter().all(|b| b.current_state() != gst::State::Null));
+        shutdown.join().unwrap();
+        let took = started.elapsed().as_secs_f32();
+        assert!((5.0..8.0).contains(&took), "shutdown took {took} s");
+        assert!(stuck.iter().all(|b| b.current_state() == gst::State::Null));
     }
 }

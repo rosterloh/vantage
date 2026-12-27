@@ -189,7 +189,7 @@ async fn main() -> Result<()> {
             );
             shutdown_signal().await;
             tracing::info!("shutdown signal received (LAN-only mode)");
-            media.shutdown();
+            stop_media(media).await;
             return Ok(());
         }
     };
@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
         );
         shutdown_signal().await;
         tracing::info!("shutdown signal received (LAN-only mode)");
-        media.shutdown();
+        stop_media(media).await;
         return Ok(());
     }
     tracing::info!("registered as {id}");
@@ -364,8 +364,16 @@ async fn main() -> Result<()> {
         shutdown_signal().await;
         tracing::info!("shutdown signal received (LAN-only mode)");
     }
-    media.shutdown();
+    stop_media(media).await;
     Ok(())
+}
+
+/// Stop the media engine off the async runtime: it can wait up to 5 s, and LAN
+/// sessions' watchdogs must keep running meanwhile.
+async fn stop_media(media: Arc<RobotMedia>) {
+    if let Err(e) = tokio::task::spawn_blocking(move || media.shutdown()).await {
+        tracing::error!("media shutdown failed: {e}");
+    }
 }
 
 async fn shutdown_signal() {
