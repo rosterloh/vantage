@@ -815,7 +815,7 @@ mod tests {
         assert!(keys.send(Input::now(Command::Stop)).is_err());
     }
 
-    /// The headless client waits for the open, so its Resume is delivered first.
+    /// The headless client waits for the open, so its Resume is delivered.
     #[tokio::test(flavor = "multi_thread")]
     async fn headless_control_resumes_then_moves() {
         let (url, mut robot) = stub_robot().await;
@@ -826,13 +826,19 @@ mod tests {
             tokio::spawn(
                 async move { crate::drive_headless(keys, &ui.open, "move", None, true).await },
             );
-        assert_eq!(next_msg(&mut robot).await, Command::Resume.into());
-        // shortcut: teleop is unreliable, but nothing drops it on loopback.
-        let moved = next_msg(&mut robot).await;
-        assert!(
-            matches!(moved, ControlMsg::Teleop(Teleop::Move { linear, .. }) if linear == 0.5),
-            "{moved:?}"
-        );
+        let forward = Teleop::Move {
+            linear: 0.5,
+            angular: 0.0,
+        };
+        // The channels are not ordered against each other, so the first move may
+        // overtake the Resume; the robot then ignores it and acts on the next.
+        loop {
+            match next_msg(&mut robot).await {
+                ControlMsg::Command(Command::Resume) => break,
+                msg => assert_eq!(msg, forward.into()),
+            }
+        }
+        assert_eq!(next_msg(&mut robot).await, forward.into());
         headless.abort();
         session.abort();
     }
