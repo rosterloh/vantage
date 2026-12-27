@@ -219,6 +219,67 @@ async fn channel_cap_applies_per_endpoint() {
     assert_echoes(peer.open_tunnel_channel("other").unwrap(), b"free".to_vec()).await;
 }
 
+/// The operator reuses a closed channel's stream id at once, while the robot may
+/// still be closing its side. The new channel must not land on the old one (#91).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tunnel_opened_while_robot_is_still_closing_the_last_one_works() {
+    let media = media_with(vec![TunnelEndpoint::new("web", echo_server().await)]);
+    let (consumer, peer) = connect(&media).await;
+
+    // Stats callbacks run on webrtcbin's own thread, which also finishes closes:
+    // keep it busy so the reopened channel always arrives first.
+    let (tick_tx, mut tick_rx) = mpsc::unbounded_channel();
+    tick_tx.send(()).unwrap();
+    let busy = tokio::spawn(async move {
+        while tick_rx.recv().await.is_some() {
+            let tick_tx = tick_tx.clone();
+            consumer.sample_rtp_stats(move |_| {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = tick_tx.send(());
+            });
+        }
+    });
+    for _ in 0..3 {
+        assert_refused(peer.open_tunnel_channel("db").unwrap()).await;
+        assert_echoes(peer.open_tunnel_channel("web").unwrap(), b"next".to_vec()).await;
+    }
+    busy.abort();
+}
+
+/// Hold every data channel ack for `delay`, in this whole process. webrtcbin logs
+/// just before it sends one, which is the only place to get in between.
+fn delay_acks(delay: Duration) {
+    use gstreamer as gst;
+    gst::init().unwrap();
+    gst::log::remove_default_log_function();
+    gst::log::set_threshold_for_name("webrtcdatachannel", gst::DebugLevel::Info);
+    gst::log::add_log_function(move |_, _, _, _, _, _, message| {
+        if message.get().is_some_and(|m| *m == *"Sending channel ack") {
+            std::thread::sleep(delay);
+        }
+    });
+}
+
+/// An unreachable target makes the robot close a channel moments after accepting
+/// it. That must not beat webrtcbin's ack, or the stream id is lost (#91).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tunnels_work_after_an_unreachable_target() {
+    delay_acks(Duration::from_millis(20));
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    let media = media_with(vec![
+        TunnelEndpoint::new("dead", dead),
+        TunnelEndpoint::new("web", echo_server().await),
+    ]);
+    let (_consumer, peer) = connect(&media).await;
+    for _ in 0..5 {
+        assert_refused(peer.open_tunnel_channel("dead").unwrap()).await;
+        assert_echoes(peer.open_tunnel_channel("web").unwrap(), b"next".to_vec()).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn selected_candidate_types_are_reported_once_connected() {
     let media = RobotMedia::new(&[]).expect("robot media builds");

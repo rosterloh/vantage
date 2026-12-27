@@ -703,6 +703,101 @@ fn control_dc_options() -> gst::Structure {
         .build()
 }
 
+/// Longest a webrtcbin thread waits for an operator channel's ack or close. Both
+/// threads carry teleop, so this stays below the robot's 500 ms control watchdog.
+const CHANNEL_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Tracks the operator's channels to order two steps webrtcbin leaves racing. Losing
+/// either race strands a channel on its stream id, and the next one the operator
+/// opens on that id is matched to it and hangs (#91).
+#[derive(Default)]
+struct OperatorChannels {
+    /// Stream id -> whether our ack has gone out; absent once webrtcbin dropped it.
+    acked: std::sync::Mutex<std::collections::HashMap<i32, bool>>,
+    changed: std::sync::Condvar,
+}
+
+impl OperatorChannels {
+    fn watch(webrtcbin: &gst::Element) -> std::sync::Arc<Self> {
+        let channels = std::sync::Arc::new(Self::default());
+
+        let this = channels.clone();
+        webrtcbin.connect("prepare-data-channel", false, move |vals| {
+            let dc = vals[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap();
+            let is_local = vals[2].get::<bool>().unwrap();
+            if !is_local {
+                this.track(&dc);
+            }
+            None
+        });
+
+        // The operator may reuse an id once it has sent its half of the close, but
+        // webrtcbin drops our channel later, on its own thread. sctpdec removes the
+        // stream's pad on the thread that would deliver the next open: hold it there.
+        let this = channels.clone();
+        let bin = webrtcbin
+            .downcast_ref::<gst::Bin>()
+            .expect("webrtcbin is a bin");
+        bin.connect_element_added(move |_, el| {
+            if el.factory().is_none_or(|f| f.name() != "sctpdec") {
+                return;
+            }
+            let this = this.clone();
+            el.connect_pad_removed(move |sctpdec, pad| {
+                // Teardown removes the pads too, and then no close follows.
+                if sctpdec.pending_state() != gst::State::VoidPending {
+                    return;
+                }
+                let name = pad.name();
+                if let Some(id) = name.strip_prefix("src_").and_then(|n| n.parse().ok())
+                    && !this.wait_until(id, |acked| acked.is_none())
+                {
+                    tracing::warn!("operator channel {id} did not finish closing");
+                }
+            });
+        });
+        channels
+    }
+
+    fn track(self: &std::sync::Arc<Self>, dc: &gst_webrtc::WebRTCDataChannel) {
+        self.acked.lock().unwrap().insert(dc.id(), false);
+        // The ack is the first thing sent on the channel, and this fires as it leaves.
+        let this = self.clone();
+        dc.connect_buffered_amount_notify(move |dc| {
+            if let Some(acked) = this.acked.lock().unwrap().get_mut(&dc.id()) {
+                *acked = true;
+            }
+            this.changed.notify_all();
+        });
+        // Emitted after webrtcbin has dropped the channel.
+        let this = self.clone();
+        dc.connect_on_close(move |dc| {
+            this.acked.lock().unwrap().remove(&dc.id());
+            this.changed.notify_all();
+        });
+    }
+
+    /// Wait for the ack: closing first makes webrtcbin fail to send it, and the
+    /// channel then never finishes closing.
+    fn wait_acked(&self, id: i32) {
+        if !self.wait_until(id, |acked| acked != Some(false)) {
+            tracing::warn!("operator channel {id} not acked");
+        }
+    }
+
+    /// Block until `done` accepts the channel's state; false if it timed out.
+    fn wait_until(&self, id: i32, done: impl Fn(Option<bool>) -> bool) -> bool {
+        let channels = self.acked.lock().unwrap();
+        let (_channels, wait) = self
+            .changed
+            .wait_timeout_while(channels, CHANNEL_STEP_TIMEOUT, |c| {
+                !done(c.get(&id).copied())
+            })
+            .unwrap();
+        !wait.timed_out()
+    }
+}
+
 /// Handle channels the operator creates on this session. Only reliable, ordered
 /// channels naming an allowlisted tunnel (`tunnel:<name>`, or the legacy `ssh`)
 /// are accepted, and only while that endpoint is under its per-session channel
@@ -725,8 +820,10 @@ fn wire_operator_channels(
     };
     let session = session.clone();
     let tunnels = tunnels.clone();
+    let channels = OperatorChannels::watch(webrtcbin);
     webrtcbin.connect("on-data-channel", false, move |vals| {
         let dc = vals[1].get::<gst_webrtc::WebRTCDataChannel>().unwrap();
+        channels.wait_acked(dc.id());
         let label = dc.label().map(|l| l.to_string()).unwrap_or_default();
         let Some(rt) = &rt else {
             tracing::warn!("closing operator channel '{label}' from {session}: tunnels disabled");
