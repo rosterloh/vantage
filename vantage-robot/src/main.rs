@@ -128,11 +128,21 @@ async fn run() -> Result<()> {
     let (events_tx, mut events_rx) =
         tokio::sync::mpsc::unbounded_channel::<(SessionId, PeerEvent)>();
 
+    // From here on a stop is held until ROS setup is done: dying inside it can leave
+    // a half-made Fast DDS file in /dev/shm that hangs other ROS programs.
+    let mut shutdown = ShutdownSignal::new()?;
     // ROS bridge, on its own spin thread: subscribes when the video source is ROS,
     // else drains the raw (pre-encode) branch into ~/image_raw. recv_raw_frame locks
     // one receiver, so exactly one drain owns it.
     #[cfg(feature = "ros")]
-    ros::start(&media, &metrics)?;
+    {
+        let limit = tokio::spawn(limit_held_stop(ShutdownSignal::new()?));
+        let started = ros::start(&media, &metrics);
+        // Awaited, so the limit cannot cut anything short after ROS setup.
+        limit.abort();
+        let _ = limit.await;
+        started?;
+    }
     #[cfg(not(feature = "ros"))]
     {
         anyhow::ensure!(
@@ -190,15 +200,23 @@ async fn run() -> Result<()> {
     };
 
     // Coordinator path (primary). If unreachable, keep running to serve LAN clients.
-    let ws = match CoordinatorWs::connect_with_token(&format!("{coord}/ws/robot"), token.as_deref())
-        .await
-    {
+    let url = format!("{coord}/ws/robot");
+    let connected = tokio::select! {
+        biased;
+        _ = shutdown.recv() => {
+            tracing::info!("shutdown signal received during startup");
+            stop_media(media).await;
+            return Ok(());
+        }
+        ws = CoordinatorWs::connect_with_token(&url, token.as_deref()) => ws,
+    };
+    let ws = match connected {
         Ok(ws) => ws,
         Err(e) => {
             tracing::warn!(
                 "coordinator unreachable ({e}) — serving LAN clients via mDNS/direct only"
             );
-            shutdown_signal().await;
+            shutdown.recv().await;
             tracing::info!("shutdown signal received (LAN-only mode)");
             stop_media(media).await;
             return Ok(());
@@ -209,7 +227,7 @@ async fn run() -> Result<()> {
         tracing::warn!(
             "coordinator registration failed ({e}) — serving LAN clients via mDNS/direct only"
         );
-        shutdown_signal().await;
+        shutdown.recv().await;
         tracing::info!("shutdown signal received (LAN-only mode)");
         stop_media(media).await;
         return Ok(());
@@ -356,7 +374,7 @@ async fn run() -> Result<()> {
                     Err(e) => tracing::warn!("telemetry encode failed: {e}"),
                 }
             }
-            _ = shutdown_signal() => {
+            _ = shutdown.recv() => {
                 tracing::info!("shutdown signal received");
                 received_shutdown = true;
                 break;
@@ -372,7 +390,7 @@ async fn run() -> Result<()> {
     }
     if !received_shutdown {
         tracing::warn!("coordinator link lost — continuing to serve LAN clients via mDNS/direct");
-        shutdown_signal().await;
+        shutdown.recv().await;
         tracing::info!("shutdown signal received (LAN-only mode)");
     }
     stop_media(media).await;
@@ -387,18 +405,42 @@ async fn stop_media(media: Arc<RobotMedia>) {
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+/// Ctrl-C or SIGTERM. Once one exists, neither ends the process by itself, and
+/// one that arrives before `recv` is kept for it.
+struct ShutdownSignal {
     #[cfg(unix)]
-    let term = async {
+    int: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    fn new() -> std::io::Result<Self> {
+        #[cfg(unix)]
         use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut s) = signal(SignalKind::terminate()) {
-            s.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+        Ok(Self {
+            #[cfg(unix)]
+            int: signal(SignalKind::interrupt())?,
+            #[cfg(unix)]
+            term: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! { _ = self.int.recv() => {}, _ = self.term.recv() => {} }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// ROS setup takes well under a second, but can hang for good, for one on a
+/// half-made file from a killed program. Give up on it 5 s after a stop.
+#[cfg(feature = "ros")]
+async fn limit_held_stop(mut shutdown: ShutdownSignal) {
+    shutdown.recv().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    ros::exit(Ok(Err(anyhow::anyhow!(
+        "ROS setup still running 5 s after a shutdown signal; exiting without it"
+    ))))
 }
