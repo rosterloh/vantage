@@ -15,11 +15,18 @@ export component AppWindow inherits Window {
     preferred-height: 540px;
     forward-focus: input;
     input := FocusScope {
-        key-pressed(event) => { root.key-pressed-text(event.text); accept }
+        // A key held while the focus was away already counted as released, so its
+        // auto-repeat must not act as a new press.
+        property <bool> ignore-repeat;
+        key-pressed(event) => {
+            if (!event.repeat) { self.ignore-repeat = false; }
+            if (!self.ignore-repeat) { root.key-pressed-text(event.text); }
+            accept
+        }
         key-released(event) => { root.key-released-text(event.text); accept }
         // Selecting telemetry text takes the focus, so the key release never
         // arrives here: stop instead of leaving a held move running.
-        focus-lost(reason) => { root.key-released-text(""); }
+        focus-lost(reason) => { self.ignore-repeat = true; root.key-released-text(""); }
         HorizontalLayout {
             padding: 8px;
             spacing: 8px;
