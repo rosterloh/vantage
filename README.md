@@ -182,11 +182,38 @@ the channel (`ControlMsg` in `vantage-protocol`):
   `KeepAlive`). The newest command wins and the robot's watchdog covers loss.
 - `command`, reliable and ordered, for commands that need delivery and a reply.
   Each is answered with a `CommandResult` carrying the command's sequence number.
-  `Stop` (Space in the client) holds the neutral command for every operator, on
-  every path, until a `Resume` (R): teleop is ignored meanwhile, and teleop the
-  sender sent before the stop is discarded even if it arrives after.
+  `Stop` (Space in the client) sets the [software stop](#software-stop) and
+  `Resume` (R) clears it. Teleop the sender sent before the stop is discarded
+  even if it arrives after.
 
 The robot drops a command sent on `control` and teleop sent on `command`.
+
+### Software stop
+
+While the software stop is latched, `vantage-robot` ignores teleop from every
+operator on every path.
+
+- **It starts latched.** After `vantage-robot` starts or restarts, teleop is
+  ignored until an operator sends `Resume`.
+- **Any connected operator can `Resume`**, including after another operator's
+  `Stop`.
+- **Every operator sees it.** The robot sends `stop_latched` with its telemetry,
+  once a second and at once on a change. The client shows whether teleop is
+  ignored, and "unknown" when the field is missing (an older robot) or telemetry
+  has stopped. Unknown never means "not stopped".
+
+Limits:
+
+- **It is not a safety device.** It does nothing if `vantage-robot`, the network
+  or the computer is down. The robot still needs a hardware e-stop.
+- **It only blocks teleop sent through vantage.** Nothing else on the robot hears
+  it, so motion commanded by any other node or controller continues.
+- **A successful `CommandResult` means the stop is latched**, not that the robot
+  has stopped moving. Vantage does not measure motion.
+
+The headless client (`VANTAGE_HEADLESS=1`, `VANTAGE_CONTROL=move`) logs the same
+state; set `VANTAGE_CONTROL_RESUME=1` to make it send one `Resume` before its
+moves.
 
 ### Control lane through the coordinator
 
@@ -202,8 +229,11 @@ over the client WebSocket (`/ws/client`, JSON):
 The coordinator relays them to the robot, which runs commands through the same
 dispatcher as the `command` channel and answers with
 `{"type":"command_result","robot":"robot-1","result":{"id":1,"result":{"Ok":null}}}`.
-Telemetry arrives as `{"type":"telemetry","robot":...,"info":{...}}` once a second.
-Teleop is not available on the lane. The lane is refused unless
+Telemetry arrives as `{"type":"telemetry","robot":...,"info":{...}}` once a second
+and when the [software stop](#software-stop) changes. `info.stop_latched` is `true`
+or `false`; missing or `null` means unknown. An older coordinator drops the field,
+so upgrade it too. Teleop is not available on the lane, but its `stop` and `resume`
+apply to every operator's teleop. The lane is refused unless
 `VANTAGE_COORDINATOR_TOKEN` is set.
 
 ## SSH over WebRTC

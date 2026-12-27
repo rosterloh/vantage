@@ -27,8 +27,24 @@ pub(crate) const MAX_PING_FAILURES: u32 = 3;
 pub trait UiSink: Send + Sync + 'static {
     fn frame(&self, frame: VideoFrame);
     fn telemetry(&self, info: &DeviceInfo);
+    /// The robot's software stop latch; `None` while it is not known.
+    fn stop_state(&self, latched: Option<bool>);
     fn status(&self, text: &str);
 }
+
+/// What to tell the operator about the software stop. It describes the latch only:
+/// the client never knows whether the robot is moving.
+pub fn stop_text(latched: Option<bool>) -> &'static str {
+    match latched {
+        Some(true) => "Software stop ON: teleop ignored until Resume (R)",
+        Some(false) => "Software stop off: teleop accepted",
+        None => "Software stop: unknown, not reported by the robot",
+    }
+}
+
+/// Telemetry comes every second; after this long without any, the last reported
+/// software stop state is no longer shown as current.
+const STOP_STATE_TTL: Duration = Duration::from_secs(3);
 
 /// A dial that has not reached an open data channel by now is abandoned.
 const NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -75,7 +91,9 @@ pub async fn run_session(
     .await?;
     tracing::info!("connected via {path}");
     ui.status(&format!("connected ({path})"));
-    run_answer_loop(link.peer, link.tx, link.rx, ui, control_rx).await
+    let result = run_answer_loop(link.peer, link.tx, link.rx, ui.clone(), control_rx).await;
+    ui.stop_state(None);
+    result
 }
 
 /// The first of `a` and `b` to succeed; if both fail, both errors.
@@ -373,6 +391,9 @@ async fn run_answer_loop(
     let mut control_closed = false;
     let mut keepalive = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     let mut ping_failures = 0u32;
+    // The software stop state on screen, and when it goes stale.
+    let mut stop_shown = None;
+    let mut stop_expiry = tokio::time::Instant::now();
     loop {
         tokio::select! {
             msg = rx.recv::<ServerMsg>() => {
@@ -403,12 +424,17 @@ async fn run_answer_loop(
                         if let Ok(info) = codec::decode::<DeviceInfo>(&bytes) {
                             telemetry_rx.add(1, &[]);
                             ui.telemetry(&info);
+                            stop_expiry = tokio::time::Instant::now() + STOP_STATE_TTL;
+                            if stop_shown != Some(info.stop_latched) {
+                                stop_shown = Some(info.stop_latched);
+                                ui.stop_state(info.stop_latched);
+                            }
                         }
                     }
                     // Control is client->robot only; nothing arrives here.
                     Some(PeerEvent::Control(_)) => {}
                     Some(PeerEvent::Command(bytes)) => match codec::decode::<CommandResult>(&bytes) {
-                        Ok(CommandResult { id, result: Ok(()) }) => tracing::info!("command {id} done"),
+                        Ok(CommandResult { id, result: Ok(()) }) => tracing::info!("command {id} accepted by the robot"),
                         Ok(CommandResult { id, result: Err(e) }) => {
                             ui.status(&format!("command failed: {e}"));
                             tracing::warn!("command {id} failed: {e}");
@@ -428,6 +454,10 @@ async fn run_answer_loop(
                     }
                     None => control_closed = true,
                 }
+            }
+            _ = tokio::time::sleep_until(stop_expiry), if stop_shown.is_some() => {
+                stop_shown = None;
+                ui.stop_state(None);
             }
             _ = keepalive.tick() => {
                 match tx.send_ping().await {
@@ -507,6 +537,17 @@ pub(crate) async fn fetch_ice(coord: &str, token: Option<&str>) -> Result<Vec<Ic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_stop_state_reads_as_unknown_not_as_not_stopped() {
+        let old =
+            br#"{"cpu_percent":1.0,"mem_used_mb":2,"mem_total_mb":3,"temps":[],"uptime_s":4}"#;
+        let info: DeviceInfo = codec::decode(old).unwrap();
+        let text = stop_text(info.stop_latched);
+        assert!(text.contains("unknown"), "{text}");
+        assert_ne!(text, stop_text(Some(false)));
+        assert!(stop_text(Some(true)).contains("Resume (R)"));
+    }
 
     #[tokio::test]
     async fn first_ok_takes_the_first_success() {

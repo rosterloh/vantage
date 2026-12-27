@@ -6,12 +6,12 @@ mod ui;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use session::{UiSink, run_session};
+use session::{UiSink, run_session, stop_text};
 use slint::ComponentHandle;
 use tokio::sync::mpsc;
 use ui::{AppWindow, SlintSink};
-use vantage_protocol::ControlMsg;
 use vantage_protocol::telemetry::DeviceInfo;
+use vantage_protocol::{Command, ControlMsg};
 use vantage_signalling::peer::VideoFrame;
 
 fn coordinator_url() -> String {
@@ -36,6 +36,8 @@ fn spawn_session(sink: Arc<dyn UiSink>, control_rx: mpsc::UnboundedReceiver<Cont
 ///   VANTAGE_CONTROL=move|keepalive  — what to send every 100ms (default: nothing)
 ///   VANTAGE_CONTROL_STOP_MS=<n>     — stop sending after n ms (simulate staleness
 ///                                     while staying connected)
+///   VANTAGE_CONTROL_RESUME=1        — send one Resume first; the robot starts with
+///                                     its software stop latched and ignores moves
 async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
     let kind = match std::env::var("VANTAGE_CONTROL") {
         Ok(k) if k == "move" || k == "keepalive" => k,
@@ -44,6 +46,11 @@ async fn headless_control(control_tx: mpsc::UnboundedSender<ControlMsg>) {
     let stop_after = std::env::var("VANTAGE_CONTROL_STOP_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
+    if std::env::var("VANTAGE_CONTROL_RESUME").is_ok_and(|v| v != "0" && !v.is_empty())
+        && control_tx.send(Command::Resume.into()).is_err()
+    {
+        return;
+    }
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     let mut elapsed = 0u64;
     loop {
@@ -151,6 +158,9 @@ impl UiSink for LogSink {
             info.mem_used_mb,
             info.mem_total_mb
         );
+    }
+    fn stop_state(&self, latched: Option<bool>) {
+        tracing::info!("{}", stop_text(latched));
     }
     fn status(&self, text: &str) {
         tracing::info!("status: {text}");

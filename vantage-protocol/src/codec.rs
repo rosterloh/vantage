@@ -34,6 +34,7 @@ mod tests {
                 celsius: 40.0,
             }],
             uptime_s: 10,
+            stop_latched: None,
         };
         let bytes = encode(&info).unwrap();
         let back: DeviceInfo = decode(&bytes).unwrap();

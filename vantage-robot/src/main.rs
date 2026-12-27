@@ -105,6 +105,9 @@ async fn main() -> Result<()> {
     // Teleop disconnect failsafe: no command is acted on unless its session is live.
     // Robot-wide Stop latch, shared by the coordinator, lane and LAN paths.
     let stop = control::StopLatch::default();
+    tracing::warn!(
+        "software stop latched at startup: teleop is ignored until an operator sends Resume"
+    );
     let mut control = control::Control::new(stop.clone());
     let mut sampler = Sampler::new()?;
     let metrics = RobotMetrics::new();
@@ -157,7 +160,7 @@ async fn main() -> Result<()> {
                      anyone on the network can teleop this robot and open its tunnels"
                 );
             }
-            let direct_port = discovery::serve_direct(media.clone(), stop, auth).await?;
+            let direct_port = discovery::serve_direct(media.clone(), stop.clone(), auth).await?;
             match discovery::advertise(&robot_info, direct_port, &addrs) {
                 Ok(daemon) => Some(daemon),
                 Err(e) => {
@@ -219,6 +222,7 @@ async fn main() -> Result<()> {
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut stop_changes = stop.subscribe();
     // Poll the failsafe often relative to CONTROL_TIMEOUT (500ms) so a stale session
     // trips promptly.
     let mut watchdog_tick = tokio::time::interval(Duration::from_millis(100));
@@ -315,8 +319,10 @@ async fn main() -> Result<()> {
             _ = heartbeat.tick() => {
                 let _ = out_tx.try_send(RobotMsg::Heartbeat);
             }
+            // Tell every operator at once instead of at the next tick.
+            Ok(()) = stop_changes.changed() => telemetry_tick.reset_immediately(),
             _ = telemetry_tick.tick() => {
-                let info = sampler.sample();
+                let info = sampler.sample(stop.is_latched());
                 metrics.record_device(&info);
                 for (s, c) in &consumers {
                     if dc_open.contains(s) {

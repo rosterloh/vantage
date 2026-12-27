@@ -172,13 +172,14 @@ async fn handle_direct_client(
 
     // Creating the consumer builds the offer and both data channels immediately.
     let consumer = media.add_consumer(session.clone(), events_tx)?;
-    let mut control = crate::control::Control::new(stop);
+    let mut control = crate::control::Control::new(stop.clone());
     control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
     let mut sampler = Sampler::new()?;
     let metrics = crate::metrics::RobotMetrics::new();
     let mut watchdog_tick = tokio::time::interval(Duration::from_millis(100));
     let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut stop_changes = stop.subscribe();
 
     loop {
         tokio::select! {
@@ -213,9 +214,11 @@ async fn handle_direct_client(
                     tracing::warn!("safe-state entered: {s} ({reason})");
                 }
             }
+            // Tell the operator at once instead of at the next tick.
+            Ok(()) = stop_changes.changed() => telemetry_tick.reset_immediately(),
             _ = telemetry_tick.tick() => {
                 if dc_open {
-                    let bytes = vantage_protocol::codec::encode(&sampler.sample())?;
+                    let bytes = vantage_protocol::codec::encode(&sampler.sample(stop.is_latched()))?;
                     consumer.send_data(&bytes)?;
                     metrics.record_stream(&consumer, "lan");
                 }
