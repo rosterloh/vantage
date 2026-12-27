@@ -8,6 +8,7 @@ use vantage_protocol::telemetry::DeviceInfo;
 use vantage_protocol::{Command, ControlMsg, Teleop};
 use vantage_signalling::peer::VideoFrame;
 
+use crate::input::{Input, NOT_CONNECTED, STOP_LOST};
 use crate::session::{UiSink, stop_text};
 
 slint::include_modules!();
@@ -30,7 +31,7 @@ fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
 /// Wire keyboard teleop input and a 100 ms keepalive onto the control channel.
 /// A key press sends a directional Move; release sends a neutral stop; the
 /// keepalive beat keeps the robot watchdog armed during an idle hold.
-pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<ControlMsg>) {
+pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Input>) {
     // Key auto-repeat must not queue a command per repeat on the reliable channel.
     let stop_held = std::rc::Rc::new(std::cell::Cell::new(false));
     {
@@ -42,9 +43,15 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
                 if matches!(msg, ControlMsg::Command(_)) && stop_held.replace(true) {
                     return;
                 }
-                let _ = tx.send(msg);
+                let sent = tx.send(Input::now(msg)).is_ok();
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_drive_text(label.into());
+                    if sent {
+                        ui.set_drive_text(label.into());
+                    } else if msg == Command::Stop.into() {
+                        ui.set_input_text(STOP_LOST.into());
+                    } else {
+                        ui.set_input_text(NOT_CONNECTED.into());
+                    }
                 }
             }
         });
@@ -54,13 +61,10 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         let weak = ui.as_weak();
         ui.on_key_released_text(move |_| {
             stop_held.set(false);
-            let _ = tx.send(
-                Teleop::Move {
-                    linear: 0.0,
-                    angular: 0.0,
-                }
-                .into(),
-            );
+            let _ = tx.send(Input::now(Teleop::Move {
+                linear: 0.0,
+                angular: 0.0,
+            }));
             if let Some(ui) = weak.upgrade() {
                 ui.set_drive_text("idle".into());
             }
@@ -73,7 +77,7 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Cont
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(100),
         move || {
-            let _ = control_tx.send(Teleop::KeepAlive.into());
+            let _ = control_tx.send(Input::now(Teleop::KeepAlive));
         },
     );
 }
@@ -126,6 +130,11 @@ impl UiSink for SlintSink {
         let _ = self
             .ui
             .upgrade_in_event_loop(move |ui| ui.set_status_text(text));
+    }
+    fn input_note(&self, note: &'static str) {
+        let _ = self
+            .ui
+            .upgrade_in_event_loop(move |ui| ui.set_input_text(note.into()));
     }
 }
 

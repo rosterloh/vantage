@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::discovery;
+use crate::input::{Gate, Input};
 
 /// Must stay well under the coordinator's 20s peer idle timeout; 5s matches the
 /// robot's heartbeat cadence.
@@ -30,6 +31,10 @@ pub trait UiSink: Send + Sync + 'static {
     /// The robot's software stop latch; `None` while it is not known.
     fn stop_state(&self, latched: Option<bool>);
     fn status(&self, text: &str);
+    /// Why operator input was not sent as pressed; empty once input is sent again.
+    fn input_note(&self, note: &'static str);
+    /// Operator input made from now on can reach the robot.
+    fn input_open(&self) {}
 }
 
 /// What to tell the operator about the software stop. It describes the latch only:
@@ -53,6 +58,10 @@ const NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// without a time to first frame.
 const FIRST_FRAME_GRACE: Duration = Duration::from_secs(5);
 
+/// How a link was dialled; also the `path` attribute of the dial metrics.
+const COORDINATOR: &str = "coordinator";
+const LAN: &str = "lan";
+
 /// How often in-stream RTP stats are sampled into metrics.
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -61,37 +70,62 @@ struct Link {
     peer: Arc<Peer>,
     tx: CoordinatorWsTx,
     rx: CoordinatorWsRx,
+    /// For the dial report, which waits for video and so is made by the session loop.
+    path: &'static str,
+    started: Instant,
+    timings: DialTimings,
 }
 
 #[tracing::instrument(skip(ui, control_rx))]
 pub async fn run_session(
     coord: String,
     ui: Arc<dyn UiSink>,
-    control_rx: mpsc::UnboundedReceiver<ControlMsg>,
+    control_rx: mpsc::UnboundedReceiver<Input>,
 ) -> Result<()> {
     let token = std::env::var("VANTAGE_COORDINATOR_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
     // Race the coordinator and the mDNS LAN path; the first to open a data channel
     // wins and the other is dropped (closing its socket tears down its robot side).
-    let (link, path) = first_ok(
+    let dial = first_ok(
         async {
             via_coordinator(&coord, token.as_deref(), ui.as_ref())
                 .await
-                .map(|l| (l, "coordinator"))
                 .context("coordinator")
         },
-        async {
-            via_mdns(ui.as_ref())
-                .await
-                .map(|l| (l, "LAN"))
-                .context("LAN")
-        },
-    )
-    .await?;
-    tracing::info!("connected via {path}");
-    ui.status(&format!("connected ({path})"));
-    let result = run_answer_loop(link.peer, link.tx, link.rx, ui.clone(), control_rx).await;
+        async { via_mdns(ui.as_ref()).await.context("LAN") },
+    );
+    run_dialled(dial, ui.clone(), control_rx).await
+}
+
+/// Everything after choosing how to dial: connect, then run the session.
+async fn run_dialled(
+    dial: impl Future<Output = Result<Link>>,
+    ui: Arc<dyn UiSink>,
+    mut control_rx: mpsc::UnboundedReceiver<Input>,
+) -> Result<()> {
+    let mut gate = Gate::new(ui.clone());
+    let result = async {
+        let link = {
+            tokio::pin!(dial);
+            // Read input while dialling too, so the operator hears at once that it
+            // was not sent.
+            loop {
+                tokio::select! {
+                    link = &mut dial => break link?,
+                    Some(input) = control_rx.recv() => {
+                        gate.admit(input);
+                    }
+                }
+            }
+        };
+        let path = if link.path == LAN { "LAN" } else { link.path };
+        tracing::info!("connected via {path}");
+        ui.status(&format!("connected ({path})"));
+        run_answer_loop(link, ui.clone(), &mut control_rx, &mut gate).await
+    }
+    .await;
+    gate.end(control_rx);
     ui.stop_state(None);
     result
 }
@@ -153,19 +187,21 @@ async fn via_coordinator(coord: &str, token: Option<&str>, ui: &dyn UiSink) -> R
             ui,
         )
         .await?;
-        peer.wait_first_frame(FIRST_FRAME_GRACE).await;
         Ok(peer)
     }
     .await;
 
-    let report = dial_report("coordinator", stage, started, timings, &result).await;
-    if let Err(e) = tx.send(&ClientMsg::DialReport(report)).await {
-        tracing::debug!("dial report not sent: {e}");
+    if result.is_err() {
+        let report = dial_report(COORDINATOR, stage, started, timings.clone(), &result).await;
+        send_report(&mut tx, report).await;
     }
     Ok(Link {
         peer: result?,
         tx,
         rx,
+        path: COORDINATOR,
+        started,
+        timings,
     })
 }
 
@@ -201,17 +237,26 @@ async fn via_mdns(ui: &dyn UiSink) -> Result<Link> {
             ui,
         )
         .await?;
-        peer.wait_first_frame(FIRST_FRAME_GRACE).await;
         Ok(peer)
     }
     .await;
-    // No coordinator on this path: the report only reaches the client's own OTLP.
-    dial_report("lan", stage, started, timings, &result).await;
+    if result.is_err() {
+        dial_report(LAN, stage, started, timings.clone(), &result).await;
+    }
     Ok(Link {
         peer: result?,
         tx,
         rx,
+        path: LAN,
+        started,
+        timings,
     })
+}
+
+async fn send_report(tx: &mut CoordinatorWsTx, report: DialReport) {
+    if let Err(e) = tx.send(&ClientMsg::DialReport(report)).await {
+        tracing::debug!("dial report not sent: {e}");
+    }
 }
 
 /// Build a dial's report and record it in this client's metrics. Only dials that
@@ -360,12 +405,19 @@ async fn negotiate(
 /// The shared answerer loop: relay signalling, render frames/telemetry, forward
 /// operator control. Identical over the coordinator and direct transports.
 async fn run_answer_loop(
-    peer: Arc<Peer>,
-    mut tx: CoordinatorWsTx,
-    mut rx: CoordinatorWsRx,
+    link: Link,
     ui: Arc<dyn UiSink>,
-    mut control_rx: mpsc::UnboundedReceiver<ControlMsg>,
+    control_rx: &mut mpsc::UnboundedReceiver<Input>,
+    gate: &mut Gate,
 ) -> Result<()> {
+    let Link {
+        peer,
+        mut tx,
+        mut rx,
+        path,
+        started,
+        timings,
+    } = link;
     // Metric instruments — no-ops until a global meter provider is installed.
     let meter = vantage_observability::opentelemetry::global::meter("vantage-client");
     let frames_rx = meter.u64_counter("vantage.client.frames_received").build();
@@ -388,6 +440,21 @@ async fn run_answer_loop(
 
     let stats = tokio::spawn(sample_stream(peer.clone()));
 
+    // Made alongside the loop: waiting for video must not delay an early Stop.
+    // shortcut: a session that ends before this is ready reports no dial; finish it
+    // on exit if short sessions need to show up in the dial metrics.
+    let report = async {
+        peer.wait_first_frame(FIRST_FRAME_GRACE).await;
+        dial_report(path, DialStage::Ready, started, timings, &Ok(peer.clone())).await
+    };
+    tokio::pin!(report);
+    let mut reported = false;
+
+    let send = |msg: ControlMsg| {
+        if let Err(e) = peer.send_control(&msg) {
+            tracing::warn!("control send failed: {e}");
+        }
+    };
     let mut control_closed = false;
     let mut keepalive = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     let mut ping_failures = 0u32;
@@ -447,12 +514,28 @@ async fn run_answer_loop(
             // Operator input (keyboard / headless stub) -> robot control channel.
             cmd = control_rx.recv(), if !control_closed => {
                 match cmd {
-                    Some(msg) => {
-                        if let Err(e) = peer.send_control(&msg) {
-                            tracing::warn!("control send failed: {e}");
+                    Some(input) => {
+                        // Open the gate first, so a waiting Stop goes out before this.
+                        if let Some(stop) = peer.marks().command_open.and_then(|at| gate.open(at)) {
+                            send(stop);
+                        }
+                        if let Some(msg) = gate.admit(input) {
+                            send(msg);
                         }
                     }
                     None => control_closed = true,
+                }
+            }
+            at = peer.wait_command_open(), if !gate.is_open() => {
+                if let Some(stop) = gate.open(at) {
+                    send(stop);
+                }
+            }
+            report = &mut report, if !reported => {
+                reported = true;
+                // On the LAN there is no coordinator to tell; the metrics are recorded.
+                if path == COORDINATOR {
+                    send_report(&mut tx, report).await;
                 }
             }
             _ = tokio::time::sleep_until(stop_expiry), if stop_shown.is_some() => {
@@ -535,8 +618,45 @@ pub(crate) async fn fetch_ice(coord: &str, token: Option<&str>) -> Result<Vec<Ic
 }
 
 #[cfg(test)]
-mod tests {
+pub mod test_sink {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Records what the operator is told about their input.
+    #[derive(Default)]
+    pub struct TestSink {
+        notes: Mutex<Vec<&'static str>>,
+        pub open: tokio::sync::Notify,
+    }
+    impl TestSink {
+        pub fn last_note(&self) -> &'static str {
+            self.notes.lock().unwrap().last().copied().unwrap_or("")
+        }
+    }
+    impl UiSink for TestSink {
+        fn frame(&self, _: VideoFrame) {}
+        fn telemetry(&self, _: &DeviceInfo) {}
+        fn stop_state(&self, _: Option<bool>) {}
+        fn status(&self, _: &str) {}
+        fn input_note(&self, note: &'static str) {
+            self.notes.lock().unwrap().push(note);
+        }
+        fn input_open(&self) {
+            self.open.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_sink::TestSink;
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vantage_protocol::signalling::RobotInfo;
+    use vantage_protocol::{Command, ControlEnvelope, RobotId, SessionId, Teleop};
+    use vantage_signalling::robot_media::RobotMedia;
+    use vantage_signalling::ws::PeerWs;
 
     #[test]
     fn missing_stop_state_reads_as_unknown_not_as_not_stopped() {
@@ -572,5 +692,154 @@ mod tests {
             msg.contains("a failed") && msg.contains("b failed"),
             "{msg}"
         );
+    }
+
+    /// A stand-in coordinator with one in-process robot, reached over real WebRTC on
+    /// this machine. Returns its URL and every operator message the robot receives.
+    async fn stub_robot() -> (String, mpsc::UnboundedReceiver<ControlMsg>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (got_tx, got_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (ws, _) = listener.accept().await.unwrap();
+            let (mut tx, mut rx) = PeerWs::accept(ws).await.unwrap().split();
+            // The client fetches `/ice` over plain HTTP from the same address.
+            tokio::spawn(async move {
+                while let Ok((mut http, _)) = listener.accept().await {
+                    let _ = http.read(&mut [0; 1024]).await;
+                    let _ = http
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]",
+                        )
+                        .await;
+                }
+            });
+            let media = RobotMedia::new(&[]).unwrap();
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let mut consumer = None;
+            loop {
+                tokio::select! {
+                    msg = rx.recv::<ClientMsg>() => match msg {
+                        Ok(Some(ClientMsg::ListRobots)) => {
+                            let robot = RobotInfo {
+                                id: RobotId("r".into()),
+                                name: "r".into(),
+                                capabilities: vec![],
+                            };
+                            tx.send(&ServerMsg::RobotList { robots: vec![robot] }).await.unwrap();
+                        }
+                        Ok(Some(ClientMsg::Connect { .. })) => {
+                            let session = SessionId("s".into());
+                            consumer = Some(media.add_consumer(session, ev_tx.clone()).unwrap());
+                        }
+                        Ok(Some(ClientMsg::Signal { signal })) => {
+                            consumer.as_ref().unwrap().handle_signal(signal).unwrap();
+                        }
+                        Ok(Some(_)) => {}
+                        _ => return,
+                    },
+                    Some((_, ev)) = ev_rx.recv() => match ev {
+                        PeerEvent::LocalDescription(signal) | PeerEvent::LocalIce(signal) => {
+                            let _ = tx.send(&ServerMsg::Signal { from: None, signal }).await;
+                        }
+                        PeerEvent::Control(b) | PeerEvent::Command(b) => {
+                            let env = codec::decode::<ControlEnvelope>(&b).unwrap();
+                            let _ = got_tx.send(env.msg);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        });
+        (url, got_rx)
+    }
+
+    /// Run a session against `url` only: no mDNS, so it can never reach a real robot.
+    fn start(
+        url: String,
+        ui: Arc<TestSink>,
+        control_rx: mpsc::UnboundedReceiver<Input>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        tokio::spawn(async move {
+            let dial = via_coordinator(&url, None, ui.as_ref());
+            run_dialled(dial, ui.clone(), control_rx).await
+        })
+    }
+
+    async fn next_msg(robot: &mut mpsc::UnboundedReceiver<ControlMsg>) -> ControlMsg {
+        tokio::time::timeout(Duration::from_secs(30), robot.recv())
+            .await
+            .expect("the robot receives a message")
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keys_pressed_while_connecting_never_reach_the_robot_except_stop() {
+        let (url, mut robot) = stub_robot().await;
+        let (keys, control_rx) = mpsc::unbounded_channel();
+        let forward = Teleop::Move {
+            linear: 1.0,
+            angular: 0.0,
+        };
+        for msg in [
+            ControlMsg::from(forward),
+            Command::Stop.into(),
+            Command::Resume.into(),
+        ] {
+            keys.send(Input::now(msg)).ok().unwrap();
+        }
+        let ui = Arc::new(TestSink::default());
+        let session = start(url, ui.clone(), control_rx);
+
+        let mut got = vec![next_msg(&mut robot).await];
+        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(1), robot.recv()).await {
+            got.push(msg);
+        }
+        assert_eq!(got, [Command::Stop.into()]);
+
+        // The same key works once the channel is open.
+        keys.send(Input::now(Command::Resume)).ok().unwrap();
+        assert_eq!(next_msg(&mut robot).await, Command::Resume.into());
+        session.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_reports_an_unsent_stop() {
+        let (keys, control_rx) = mpsc::unbounded_channel();
+        let ui = Arc::new(TestSink::default());
+        keys.send(Input::now(Command::Stop)).ok().unwrap();
+        let dial = async { Err(anyhow::anyhow!("no robots online")) };
+        let result = run_dialled(dial, ui.clone(), control_rx).await;
+        assert!(result.is_err());
+        assert_eq!(ui.last_note(), crate::input::STOP_LOST);
+        assert!(keys.send(Input::now(Command::Stop)).is_err());
+    }
+
+    /// The headless client waits for the open, so its Resume is delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn headless_control_resumes_then_moves() {
+        let (url, mut robot) = stub_robot().await;
+        let (keys, control_rx) = mpsc::unbounded_channel();
+        let ui = Arc::new(TestSink::default());
+        let session = start(url, ui.clone(), control_rx);
+        let headless =
+            tokio::spawn(
+                async move { crate::drive_headless(keys, &ui.open, "move", None, true).await },
+            );
+        let forward = Teleop::Move {
+            linear: 0.5,
+            angular: 0.0,
+        };
+        // The channels are not ordered against each other, so the first move may
+        // overtake the Resume; the robot then ignores it and acts on the next.
+        loop {
+            match next_msg(&mut robot).await {
+                ControlMsg::Command(Command::Resume) => break,
+                msg => assert_eq!(msg, forward.into()),
+            }
+        }
+        assert_eq!(next_msg(&mut robot).await, forward.into());
+        headless.abort();
+        session.abort();
     }
 }
