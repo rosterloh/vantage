@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use slint::{
-    ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, SharedString, StyledText, Weak,
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, StyledText, Weak,
 };
 use tokio::sync::mpsc;
 use vantage_protocol::telemetry::DeviceInfo;
@@ -9,6 +9,7 @@ use vantage_protocol::{Command, ControlMsg, Teleop};
 use vantage_signalling::peer::VideoFrame;
 
 use crate::input::{Input, NOT_CONNECTED, STOP_LOST};
+use crate::robot_state;
 use crate::session::{UiSink, stop_text};
 
 slint::include_modules!();
@@ -114,11 +115,25 @@ impl UiSink for SlintSink {
             info.temps.len(),
             info.uptime_s
         );
+        let lines: Vec<StateLine> = robot_state::lines(info)
+            .into_iter()
+            .map(|l| StateLine {
+                text: l.text.into(),
+                stale: l.stale,
+            })
+            .collect();
         let _ = self.ui.upgrade_in_event_loop(move |ui| {
             let text =
                 StyledText::from_markdown(&md).unwrap_or_else(|_| StyledText::from_plain_text(&md));
             ui.set_telemetry_text(text);
+            ui.set_robot_state(ModelRc::from(lines.as_slice()));
+            ui.set_telemetry_lost(false);
         });
+    }
+    fn telemetry_lost(&self) {
+        let _ = self
+            .ui
+            .upgrade_in_event_loop(|ui| ui.set_telemetry_lost(true));
     }
     fn stop_state(&self, latched: Option<bool>) {
         let _ = self

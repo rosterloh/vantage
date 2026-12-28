@@ -241,10 +241,41 @@ dispatcher as the `command` channel and answers with
 `{"type":"command_result","robot":"robot-1","result":{"id":1,"result":{"Ok":null}}}`.
 Telemetry arrives as `{"type":"telemetry","robot":...,"info":{...}}` once a second
 and when the [software stop](#software-stop) changes. `info.stop_latched` is `true`
-or `false`; missing or `null` means unknown. An older coordinator drops the field,
-so upgrade it too. Teleop is not available on the lane, but its `stop` and `resume`
+or `false`; missing or `null` means unknown. An older coordinator drops newer
+fields, so upgrade it too. Teleop is not available on the lane, but its `stop` and `resume`
 apply to every operator's teleop. The lane is refused unless
 `VANTAGE_COORDINATOR_TOKEN` is set.
+
+## Robot state from ROS 2
+
+A robot built with `--features ros` can add its own state to the telemetry shown
+beside the video. Each topic is off until its variable names one:
+
+| Variable (robot) | Topic type | Shown | Stale after |
+|------------------|------------|-------|-------------|
+| `VANTAGE_ROS_BATTERY_TOPIC` | `sensor_msgs/BatteryState` | charge, voltage, charging or not | 30 s |
+| `VANTAGE_ROS_DIAGNOSTICS_TOPIC` | `diagnostic_msgs/DiagnosticArray` | worst level, and the names of anything not OK | 5 s |
+| `VANTAGE_ROS_JOINT_STATES_TOPIC` | `sensor_msgs/JointState` | position by joint name, in radians or metres | 3 s |
+
+- **Once a second.** The robot keeps only the newest message on each topic and sends
+  a summary of it with the telemetry.
+- **Every value shows its age**, counted from when the robot received the message,
+  not from its header stamp. The client greys out a value past the limit above, and
+  all of them when telemetry stops. A topic with no message yet says "nothing
+  received yet".
+- **Unmeasured values are unknown**, never zero. That includes a charge outside the
+  0 to 1 that `BatteryState` defines: a driver that sends 0 to 100 shows no charge.
+- **Use an aggregated diagnostics topic**, normally `/diagnostics_agg`. Several nodes
+  publish on `/diagnostics`, each with only its own components, and only the newest
+  message is shown, so one node's OK would replace another's error. Likewise, joint
+  states need a topic whose messages list every joint.
+- **Diagnostic levels** rank OK, WARN, STALE, ERROR. An unknown level counts as ERROR.
+- **Names and lists from other nodes are cut**: names to 64 characters, diagnostics
+  to the 16 most severe entries and joints to the first 32. The client says how many
+  are left out.
+- On the [control lane](#control-lane-through-the-coordinator) the same data is in
+  `info.battery`, `info.diagnostics` and `info.joints`, missing or `null` when the
+  topic is not set up.
 
 ## SSH over WebRTC
 

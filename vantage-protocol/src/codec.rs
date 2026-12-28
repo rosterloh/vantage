@@ -35,6 +35,9 @@ mod tests {
             }],
             uptime_s: 10,
             stop_latched: None,
+            battery: None,
+            diagnostics: None,
+            joints: None,
         };
         let bytes = encode(&info).unwrap();
         let back: DeviceInfo = decode(&bytes).unwrap();
