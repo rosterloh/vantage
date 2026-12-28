@@ -3,13 +3,12 @@
 //! [`init`] sets up the process-wide `tracing` subscriber. When
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` is set it additionally exports logs, metrics,
 //! and traces over OTLP/gRPC (default port 4317) to a collector — Grafana
-//! Alloy, the OpenTelemetry Collector, or a Grafana Cloud OTLP endpoint. When
-//! the variable is unset it falls back to the previous behaviour: plain
-//! `RUST_LOG`-filtered logging on stderr, with zero export machinery started.
+//! Alloy or the OpenTelemetry Collector. `http://` only: no TLS feature is
+//! enabled. When the variable is unset it falls back to the previous behaviour:
+//! plain `RUST_LOG`-filtered logging on stderr, with zero export machinery started.
 //!
-//! Standard OTLP environment variables apply, e.g. `OTEL_EXPORTER_OTLP_HEADERS`
-//! (auth for Grafana Cloud) and `OTEL_SERVICE_NAME` (overrides the name passed
-//! to [`init`]).
+//! `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_RESOURCE_ATTRIBUTES` apply too.
+//! `OTEL_SERVICE_NAME` does not: the name passed to [`init`] wins.
 //!
 //! The returned [`OtelGuard`] must be kept alive for the whole process; dropping
 //! it flushes and shuts down the exporters.
