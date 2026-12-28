@@ -1,7 +1,12 @@
-import { VerticalBox } from "std-widgets.slint";
+import { Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+export struct StateLine { text: string, stale: bool }
 export component AppWindow inherits Window {
     in property <image> video-frame;
     in property <styled-text> telemetry-text: @markdown("waiting for telemetry…");
+    // Plain text, not markdown: it contains names chosen by other ROS nodes.
+    in property <[StateLine]> robot-state;
+    // No telemetry arrives any more, so every robot-state line is out of date.
+    in property <bool> telemetry-lost;
     in property <string> status-text: "starting…";
     in property <string> drive-text: "idle";
     // Why the last key was not sent as pressed; empty when there is nothing to say.
@@ -62,6 +67,25 @@ export component AppWindow inherits Window {
                     text: root.telemetry-text;
                     default-font-size: 13px;
                     selectable: true;
+                }
+                if root.robot-state.length > 0: ScrollView {
+                    vertical-stretch: 1;
+                    // Else one long name widens every line past the edge.
+                    viewport-width: self.visible-width;
+                    VerticalLayout {
+                        alignment: start;
+                        if root.telemetry-lost: Text {
+                            text: "Telemetry lost, last known values:";
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        for line in root.robot-state: Text {
+                            text: line.text;
+                            color: line.stale || root.telemetry-lost ? Palette.foreground.with-alpha(0.4) : Palette.foreground;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
         }

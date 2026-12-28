@@ -135,16 +135,16 @@ async fn run() -> Result<()> {
     // else drains the raw (pre-encode) branch into ~/image_raw. recv_raw_frame locks
     // one receiver, so exactly one drain owns it.
     #[cfg(feature = "ros")]
-    {
+    let robot_state = {
         let limit = tokio::spawn(limit_held_stop(ShutdownSignal::new()?));
         let started = ros::start(&media, &metrics);
         // Awaited, so the limit cannot cut anything short after ROS setup.
         limit.abort();
         let _ = limit.await;
-        started?;
-    }
+        Some(started?)
+    };
     #[cfg(not(feature = "ros"))]
-    {
+    let robot_state: Option<telemetry::RobotState> = {
         anyhow::ensure!(
             media.frame_input().is_none(),
             "VANTAGE_VIDEO_SOURCE=ros needs vantage-robot built with --features ros"
@@ -167,7 +167,9 @@ async fn run() -> Result<()> {
             }
             tracing::warn!("raw-frame drain task exited");
         });
-    }
+        None
+    };
+    sampler.robot_state = robot_state.clone();
 
     // LAN fast path: direct signalling listener + mDNS advertisement, independent of
     // the coordinator so an offline LAN client can still discover and connect.
@@ -181,7 +183,8 @@ async fn run() -> Result<()> {
                      anyone on the network can teleop this robot and open its tunnels"
                 );
             }
-            let direct_port = discovery::serve_direct(media.clone(), stop.clone(), auth).await?;
+            let direct_port =
+                discovery::serve_direct(media.clone(), stop.clone(), auth, robot_state).await?;
             match discovery::advertise(&robot_info, direct_port, &addrs) {
                 Ok(daemon) => Some(daemon),
                 Err(e) => {

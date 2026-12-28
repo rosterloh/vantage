@@ -7,6 +7,17 @@ pub struct TempReading {
     pub celsius: f32,
 }
 
+/// The robot's battery, from a ROS `sensor_msgs/BatteryState`. Missing values were
+/// not measured, or make no sense.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Battery {
+    /// Time since the robot received the values; `None` if it never did.
+    pub age_ms: Option<u64>,
+    pub charge_percent: Option<f32>,
+    pub voltage: Option<f32>,
+    pub charging: Option<bool>,
+}
+
 /// Host/device metrics sampled by the robot and shown beside the video.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -20,6 +31,9 @@ pub struct DeviceInfo {
     /// unknown, never "not stopped". It says nothing about measured motion.
     #[serde(default)]
     pub stop_latched: Option<bool>,
+    /// `None` when the robot is not set up to report it, here and below.
+    #[serde(default)]
+    pub battery: Option<Battery>,
 }
 
 #[cfg(test)]
@@ -38,6 +52,12 @@ mod tests {
             }],
             uptime_s: 3600,
             stop_latched: Some(true),
+            battery: Some(Battery {
+                age_ms: Some(120),
+                charge_percent: Some(81.5),
+                voltage: None,
+                charging: Some(false),
+            }),
         };
         let json = serde_json::to_string(&info).unwrap();
         let back: DeviceInfo = serde_json::from_str(&json).unwrap();
@@ -65,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn older_client_decodes_telemetry_with_the_stop_latch() {
+    fn older_client_decodes_telemetry_with_newer_fields() {
         for stop_latched in [None, Some(false), Some(true)] {
             let bytes = crate::codec::encode(&DeviceInfo {
                 cpu_percent: 1.0,
@@ -74,6 +94,7 @@ mod tests {
                 temps: vec![],
                 uptime_s: 4,
                 stop_latched,
+                battery: Some(Battery::default()),
             })
             .unwrap();
             assert_eq!(
@@ -84,9 +105,10 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_from_an_older_robot_leaves_the_stop_latch_unknown() {
+    fn telemetry_from_an_older_robot_leaves_newer_fields_unset() {
         let bytes = crate::codec::encode(&old()).unwrap();
         let info: DeviceInfo = crate::codec::decode(&bytes).unwrap();
         assert_eq!(info.stop_latched, None);
+        assert_eq!(info.battery, None);
     }
 }

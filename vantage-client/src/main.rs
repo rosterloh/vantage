@@ -1,5 +1,6 @@
 mod discovery;
 mod input;
+mod robot_state;
 mod session;
 mod tunnels;
 mod ui;
@@ -174,6 +175,10 @@ impl UiSink for LogSink {
             info.mem_used_mb,
             info.mem_total_mb
         );
+        for line in robot_state::lines(info) {
+            let stale = if line.stale { " [stale]" } else { "" };
+            tracing::info!("robot state: {}{stale}", line.text);
+        }
     }
     fn stop_state(&self, latched: Option<bool>) {
         tracing::info!("{}", stop_text(latched));

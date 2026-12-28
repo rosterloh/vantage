@@ -1,11 +1,13 @@
 //! Feature-gated ROS 2 bridge, the only place rclrs appears. With
 //! `VANTAGE_VIDEO_SOURCE=ros` it subscribes to an image topic and feeds the
 //! pipeline; otherwise it publishes the camera's raw frames as `~/image_raw` +
-//! `~/camera_info`.
+//! `~/camera_info`. [`state`] subscribes to the robot's own state for telemetry.
 //!
 //! ROS is never torn down. Fast DDS threads crash if the process runs its global
 //! destructors under them, and stopping them first can deadlock or crash inside
 //! Fast DDS 3.6.2. So the ROS handles are leaked and the process ends in [`exit`].
+
+mod state;
 
 use std::io::Write;
 use std::mem::ManuallyDrop;
@@ -25,6 +27,7 @@ use vantage_signalling::robot_media::{FrameInput, FrameLayout, RobotMedia};
 
 use crate::convert::{camera_info_parts, image_parts, pixel_format};
 use crate::metrics::RobotMetrics;
+use crate::telemetry::RobotState;
 
 /// End the process with the status `main` would have given, skipping global
 /// destructors and `atexit` handlers (see the module docs). `result` is what
@@ -49,8 +52,9 @@ pub fn exit(result: std::thread::Result<Result<()>>) -> ! {
 }
 
 /// Create the node, wire it to `media` and spin it on its own thread so the
-/// tokio runtime is never blocked. It runs until [`exit`].
-pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<()> {
+/// tokio runtime is never blocked. It runs until [`exit`]. Returns the robot state
+/// to add to telemetry.
+pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<RobotState> {
     let executor = Context::default_from_env()?.create_basic_executor();
     let name = std::env::var("VANTAGE_CAMERA_NODE").unwrap_or_else(|_| "vantage_camera".into());
     // Leaked, which keeps the ROS context alive even if a step below fails.
@@ -59,10 +63,11 @@ pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<()> {
         Some(input) => std::mem::forget(subscribe(&node, input)?),
         None => publish(&node, media.clone(), metrics.clone())?,
     }
+    let state = state::subscribe(&node)?;
     std::thread::Builder::new()
         .name("ros-spin".into())
         .spawn(move || spin(executor))?;
-    Ok(())
+    Ok(state)
 }
 
 /// Spin until shutdown. A failed take is a spurious wake-up; other errors are

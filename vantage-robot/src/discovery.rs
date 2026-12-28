@@ -21,7 +21,7 @@ use vantage_signalling::peer::PeerEvent;
 use vantage_signalling::robot_media::RobotMedia;
 use vantage_signalling::ws::{PeerWs, Unauthorized};
 
-use crate::telemetry::Sampler;
+use crate::telemetry::{RobotState, Sampler};
 
 /// Who may open a direct LAN session.
 pub enum DirectAuth {
@@ -63,6 +63,7 @@ pub async fn serve_direct(
     media: Arc<RobotMedia>,
     stop: crate::control::StopLatch,
     auth: DirectAuth,
+    robot_state: Option<RobotState>,
 ) -> Result<u16> {
     let listener = TcpListener::bind("0.0.0.0:0")
         .await
@@ -75,6 +76,7 @@ pub async fn serve_direct(
             match listener.accept().await {
                 Ok((stream, addr)) => {
                     let (media, stop, auth) = (media.clone(), stop.clone(), auth.clone());
+                    let robot_state = robot_state.clone();
                     tokio::spawn(async move {
                         tracing::info!("direct client connecting from {addr}");
                         // Authenticate before a consumer (and its data channels) exists.
@@ -95,7 +97,7 @@ pub async fn serve_direct(
                                 return;
                             }
                         };
-                        if let Err(e) = handle_direct_client(media, stop, ws).await {
+                        if let Err(e) = handle_direct_client(media, stop, ws, robot_state).await {
                             tracing::warn!("direct client {addr} ended: {e}");
                         }
                     });
@@ -149,6 +151,7 @@ async fn handle_direct_client(
     media: Arc<RobotMedia>,
     stop: crate::control::StopLatch,
     ws: PeerWs,
+    robot_state: Option<RobotState>,
 ) -> Result<()> {
     let (mut tx, mut rx) = ws.split();
 
@@ -176,6 +179,7 @@ async fn handle_direct_client(
     control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
     let mut sampler = Sampler::new()?;
+    sampler.robot_state = robot_state;
     let metrics = crate::metrics::RobotMetrics::new();
     let mut watchdog_tick = tokio::time::interval(Duration::from_millis(100));
     let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));
@@ -293,7 +297,7 @@ mod tests {
     async fn direct_path_needs_the_secret_before_it_offers() {
         let media = Arc::new(RobotMedia::new(&default_ice()).expect("robot media builds"));
         let secret = DirectAuth::Secret("s3cret".into());
-        let port = serve_direct(media.clone(), Default::default(), secret)
+        let port = serve_direct(media.clone(), Default::default(), secret, None)
             .await
             .unwrap();
         let url = format!("ws://127.0.0.1:{port}");
@@ -317,7 +321,7 @@ mod tests {
     #[tokio::test]
     async fn insecure_direct_path_offers_without_a_secret() {
         let media = Arc::new(RobotMedia::new(&default_ice()).expect("robot media builds"));
-        let port = serve_direct(media.clone(), Default::default(), DirectAuth::Open)
+        let port = serve_direct(media.clone(), Default::default(), DirectAuth::Open, None)
             .await
             .unwrap();
         let url = format!("ws://127.0.0.1:{port}");

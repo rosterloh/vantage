@@ -28,6 +28,8 @@ pub(crate) const MAX_PING_FAILURES: u32 = 3;
 pub trait UiSink: Send + Sync + 'static {
     fn frame(&self, frame: VideoFrame);
     fn telemetry(&self, info: &DeviceInfo);
+    /// Telemetry has stopped arriving, so what it last said is out of date.
+    fn telemetry_lost(&self) {}
     /// The robot's software stop latch; `None` while it is not known.
     fn stop_state(&self, latched: Option<bool>);
     fn status(&self, text: &str);
@@ -48,8 +50,8 @@ pub fn stop_text(latched: Option<bool>) -> &'static str {
 }
 
 /// Telemetry comes every second; after this long without any, the last reported
-/// software stop state is no longer shown as current.
-const STOP_STATE_TTL: Duration = Duration::from_secs(3);
+/// software stop and robot state are no longer shown as current.
+const TELEMETRY_TTL: Duration = Duration::from_secs(3);
 
 /// A dial that has not reached an open data channel by now is abandoned.
 const NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -127,6 +129,7 @@ async fn run_dialled(
     .await;
     gate.end(control_rx);
     ui.stop_state(None);
+    ui.telemetry_lost();
     result
 }
 
@@ -491,7 +494,7 @@ async fn run_answer_loop(
                         if let Ok(info) = codec::decode::<DeviceInfo>(&bytes) {
                             telemetry_rx.add(1, &[]);
                             ui.telemetry(&info);
-                            stop_expiry = tokio::time::Instant::now() + STOP_STATE_TTL;
+                            stop_expiry = tokio::time::Instant::now() + TELEMETRY_TTL;
                             if stop_shown != Some(info.stop_latched) {
                                 stop_shown = Some(info.stop_latched);
                                 ui.stop_state(info.stop_latched);
@@ -541,6 +544,7 @@ async fn run_answer_loop(
             _ = tokio::time::sleep_until(stop_expiry), if stop_shown.is_some() => {
                 stop_shown = None;
                 ui.stop_state(None);
+                ui.telemetry_lost();
             }
             _ = keepalive.tick() => {
                 match tx.send_ping().await {

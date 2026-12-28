@@ -1,7 +1,14 @@
+use std::sync::Arc;
+
 use sysinfo::{Components, System};
 use vantage_protocol::telemetry::{DeviceInfo, TempReading};
 
+/// Adds the robot's own state (battery and so on) to a sample. The ROS bridge
+/// provides it.
+pub type RobotState = Arc<dyn Fn(&mut DeviceInfo) + Send + Sync>;
+
 pub struct Sampler {
+    pub robot_state: Option<RobotState>,
     sys: System,
     components: Components,
 }
@@ -12,6 +19,7 @@ impl Sampler {
         // Baseline so the first sample's CPU usage is a delta, not 0% or a since-boot average.
         sys.refresh_cpu_usage();
         Ok(Self {
+            robot_state: None,
             sys,
             components: Components::new_with_refreshed_list()?,
         })
@@ -36,7 +44,7 @@ impl Sampler {
             })
             .collect();
 
-        DeviceInfo {
+        let mut info = DeviceInfo {
             cpu_percent,
             mem_used_mb: self.sys.used_memory() / (1024 * 1024),
             mem_total_mb: self.sys.total_memory() / (1024 * 1024),
@@ -44,7 +52,12 @@ impl Sampler {
             // 0 when unreadable, as sysinfo 0.39 reported it.
             uptime_s: System::uptime().unwrap_or(0),
             stop_latched: Some(stop_latched),
+            battery: None,
+        };
+        if let Some(add) = &self.robot_state {
+            add(&mut info);
         }
+        info
     }
 }
 

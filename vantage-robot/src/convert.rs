@@ -1,8 +1,9 @@
-//! Pure, ROS-free conversion of pre-encode tee frames into plain message-body
-//! descriptions. `ros/mod.rs` maps these onto `sensor_msgs` types; this module
-//! never references `rclrs`/`sensor_msgs`, so it compiles and tests in the
+//! Pure, ROS-free conversion between vantage's types and plain message fields:
+//! pre-encode tee frames out, robot state in. `ros/` maps these onto the message
+//! types; this module never references `rclrs`/`sensor_msgs`, so it compiles and tests in the
 //! default (ROS-free) lane.
 
+use vantage_protocol::telemetry::Battery;
 use vantage_signalling::peer::RawFrame;
 use vantage_signalling::robot_media::PixelFormat;
 
@@ -63,9 +64,54 @@ pub fn pixel_format(encoding: &str) -> Option<PixelFormat> {
     })
 }
 
+/// Summarise a `sensor_msgs/BatteryState`. JSON has no NaN, which the message uses
+/// for "not measured". A percentage outside 0 to 1 is dropped too: some drivers
+/// send 0 to 100, and guessing could show an empty battery as full.
+pub fn battery(age_ms: u64, percentage: f32, voltage: f32, status: u8) -> Battery {
+    Battery {
+        age_ms: Some(age_ms),
+        charge_percent: (0.0..=1.0)
+            .contains(&percentage)
+            .then_some(percentage * 100.0),
+        voltage: voltage.is_finite().then_some(voltage),
+        // POWER_SUPPLY_STATUS_*: 1 is charging, 2 to 4 are discharging, not
+        // charging and full, anything else is unknown.
+        charging: match status {
+            1 => Some(true),
+            2..=4 => Some(false),
+            _ => None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmeasured_battery_values_are_missing_and_survive_json() {
+        use vantage_protocol::codec;
+        let nan = battery(7, f32::NAN, f32::NAN, 0);
+        let unknown = Battery {
+            age_ms: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(nan, unknown);
+        let bytes = codec::encode(&nan).unwrap();
+        assert_eq!(codec::decode::<Battery>(&bytes).unwrap(), unknown);
+
+        assert_eq!(battery(7, 85.0, f32::INFINITY, 9), unknown);
+        assert_eq!(
+            battery(7, 0.5, 24.0, 1),
+            Battery {
+                age_ms: Some(7),
+                charge_percent: Some(50.0),
+                voltage: Some(24.0),
+                charging: Some(true),
+            }
+        );
+        assert_eq!(battery(7, 1.0, 24.0, 4).charging, Some(false));
+    }
 
     #[test]
     fn pixel_format_maps_ros_encodings() {
