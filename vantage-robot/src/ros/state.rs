@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use rclrs::{IntoPrimitiveOptions, Node};
 use ros_env::diagnostic_msgs::msg::rmw::DiagnosticArray;
-use ros_env::sensor_msgs::msg::rmw::BatteryState;
+use ros_env::sensor_msgs::msg::rmw::{BatteryState, JointState};
 use rosidl_runtime_rs::Message;
 
 use crate::convert;
@@ -55,6 +55,7 @@ pub fn subscribe(node: &Node) -> Result<RobotState> {
     let _ = tests::BRIDGE_NODE.set(node.clone());
     let battery = Latest::<BatteryState>::subscribe(node, "VANTAGE_ROS_BATTERY_TOPIC")?;
     let diagnostics = Latest::<DiagnosticArray>::subscribe(node, "VANTAGE_ROS_DIAGNOSTICS_TOPIC")?;
+    let joints = Latest::<JointState>::subscribe(node, "VANTAGE_ROS_JOINT_STATES_TOPIC")?;
     Ok(Arc::new(move |info| {
         info.battery = battery.as_ref().map(|latest| {
             latest.read(|age, m| {
@@ -65,6 +66,9 @@ pub fn subscribe(node: &Node) -> Result<RobotState> {
             latest.read(|age, m| {
                 convert::diagnostics(age, m.status.iter().map(|s| (s.level, &*s.name)))
             })
+        });
+        info.joints = joints.as_ref().map(|latest| {
+            latest.read(|age, m| convert::joints(age, m.name.iter().map(|n| &**n), &m.position))
         });
     }))
 }
@@ -80,7 +84,7 @@ mod tests {
     use tokio::net::TcpListener;
     use vantage_protocol::SessionId;
     use vantage_protocol::signalling::{RobotMsg, ServerMsg};
-    use vantage_protocol::telemetry::{Battery, DeviceInfo, DiagnosticLevel, Diagnostics};
+    use vantage_protocol::telemetry::{Battery, DeviceInfo, DiagnosticLevel, Diagnostics, Joints};
     use vantage_signalling::ws::{PeerWs, PeerWsRx};
 
     use super::*;
@@ -113,6 +117,7 @@ mod tests {
             .env(CHILD, "1")
             .env("VANTAGE_ROS_BATTERY_TOPIC", "/test/battery")
             .env("VANTAGE_ROS_DIAGNOSTICS_TOPIC", "/test/diagnostics")
+            .env("VANTAGE_ROS_JOINT_STATES_TOPIC", "/test/joint_states")
             .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
             .env("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")
             .stderr(Stdio::inherit())
@@ -155,6 +160,7 @@ mod tests {
             let info = telemetry(&mut rx).await;
             assert_eq!(info.battery, Some(Battery::default()));
             assert_eq!(info.diagnostics, Some(Diagnostics::default()));
+            assert_eq!(info.joints, Some(Joints::default()));
 
             let node = BRIDGE_NODE.get().unwrap();
             let battery = node
@@ -162,6 +168,9 @@ mod tests {
                 .unwrap();
             let diagnostics = node
                 .create_publisher::<DiagnosticArray>("/test/diagnostics")
+                .unwrap();
+            let joints = node
+                .create_publisher::<JointState>("/test/joint_states")
                 .unwrap();
             let info = loop {
                 // Repeats because the subscriptions are best effort.
@@ -187,10 +196,18 @@ mod tests {
                         ..Default::default()
                     })
                     .unwrap();
+                joints
+                    .publish(&JointState {
+                        name: Sequence::from_iter(["elbow".into()]),
+                        position: Sequence::from_iter([-1.5]),
+                        ..Default::default()
+                    })
+                    .unwrap();
                 let info = telemetry(&mut rx).await;
                 let received = [
                     info.battery.as_ref().unwrap().age_ms,
                     info.diagnostics.as_ref().unwrap().age_ms,
+                    info.joints.as_ref().unwrap().age_ms,
                 ];
                 if received.iter().all(Option::is_some) {
                     break info;
@@ -205,6 +222,11 @@ mod tests {
             assert_eq!(diagnostics.worst, Some(DiagnosticLevel::Warn));
             assert_eq!(diagnostics.not_ok.len(), 1);
             assert_eq!(diagnostics.not_ok[0].name, "arm");
+
+            let joints = info.joints.unwrap();
+            assert_eq!(joints.positions.len(), 1);
+            assert_eq!(joints.positions[0].name, "elbow");
+            assert_eq!(joints.positions[0].position, Some(-1.5));
 
             // Nothing is published any more, so the values only get older.
             let later = telemetry(&mut rx).await.battery.unwrap();

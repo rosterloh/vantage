@@ -54,6 +54,7 @@ impl Sampler {
             stop_latched: Some(stop_latched),
             battery: None,
             diagnostics: None,
+            joints: None,
         };
         if let Some(add) = &self.robot_state {
             add(&mut info);

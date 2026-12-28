@@ -255,6 +255,7 @@ beside the video. Each topic is off until its variable names one:
 |------------------|------------|-------|-------------|
 | `VANTAGE_ROS_BATTERY_TOPIC` | `sensor_msgs/BatteryState` | charge, voltage, charging or not | 30 s |
 | `VANTAGE_ROS_DIAGNOSTICS_TOPIC` | `diagnostic_msgs/DiagnosticArray` | worst level, and the names of anything not OK | 5 s |
+| `VANTAGE_ROS_JOINT_STATES_TOPIC` | `sensor_msgs/JointState` | position by joint name, in radians or metres | 3 s |
 
 - **Once a second.** The robot keeps only the newest message on each topic and sends
   a summary of it with the telemetry.
@@ -266,12 +267,15 @@ beside the video. Each topic is off until its variable names one:
   0 to 1 that `BatteryState` defines: a driver that sends 0 to 100 shows no charge.
 - **Use an aggregated diagnostics topic**, normally `/diagnostics_agg`. Several nodes
   publish on `/diagnostics`, each with only its own components, and only the newest
-  message is shown, so one node's OK would replace another's error.
+  message is shown, so one node's OK would replace another's error. Likewise, joint
+  states need a topic whose messages list every joint.
 - **Diagnostic levels** rank OK, WARN, STALE, ERROR. An unknown level counts as ERROR.
-- **Names and lists from other nodes are cut**: names to 64 characters, and
-  diagnostics to the 16 most severe entries. The client says how many are left out.
+- **Names and lists from other nodes are cut**: names to 64 characters, diagnostics
+  to the 16 most severe entries and joints to the first 32. The client says how many
+  are left out.
 - On the [control lane](#control-lane-through-the-coordinator) the same data is in
-  `info.battery` and `info.diagnostics`, missing or `null` when the topic is not set up.
+  `info.battery`, `info.diagnostics` and `info.joints`, missing or `null` when the
+  topic is not set up.
 
 ## SSH over WebRTC
 

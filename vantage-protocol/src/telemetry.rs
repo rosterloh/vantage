@@ -49,6 +49,24 @@ pub struct Diagnostics {
     pub not_ok_total: u32,
 }
 
+/// One joint's position in radians or metres; `None` if the message has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointPosition {
+    pub name: String,
+    pub position: Option<f32>,
+}
+
+/// Summary of a ROS `sensor_msgs/JointState`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Joints {
+    /// Time since the robot received the values; `None` if it never did.
+    pub age_ms: Option<u64>,
+    /// In message order. The robot limits how many it sends.
+    pub positions: Vec<JointPosition>,
+    /// How many joints there are, including any left out of `positions`.
+    pub total: u32,
+}
+
 /// Host/device metrics sampled by the robot and shown beside the video.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -67,6 +85,8 @@ pub struct DeviceInfo {
     pub battery: Option<Battery>,
     #[serde(default)]
     pub diagnostics: Option<Diagnostics>,
+    #[serde(default)]
+    pub joints: Option<Joints>,
 }
 
 #[cfg(test)]
@@ -99,6 +119,14 @@ mod tests {
                     name: "arm".into(),
                 }],
                 not_ok_total: 1,
+            }),
+            joints: Some(Joints {
+                age_ms: Some(5),
+                positions: vec![JointPosition {
+                    name: "elbow".into(),
+                    position: Some(-1.5),
+                }],
+                total: 1,
             }),
         };
         let json = serde_json::to_string(&info).unwrap();
@@ -138,6 +166,7 @@ mod tests {
                 stop_latched,
                 battery: Some(Battery::default()),
                 diagnostics: Some(Diagnostics::default()),
+                joints: Some(Joints::default()),
             })
             .unwrap();
             assert_eq!(
@@ -154,5 +183,6 @@ mod tests {
         assert_eq!(info.stop_latched, None);
         assert_eq!(info.battery, None);
         assert_eq!(info.diagnostics, None);
+        assert_eq!(info.joints, None);
     }
 }

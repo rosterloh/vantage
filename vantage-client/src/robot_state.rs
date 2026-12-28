@@ -7,6 +7,8 @@ use vantage_protocol::telemetry::{Battery, DeviceInfo, DiagnosticLevel, Diagnost
 const BATTERY_STALE_MS: u64 = 30_000;
 /// Diagnostics come once a second by convention.
 const DIAGNOSTICS_STALE_MS: u64 = 5_000;
+/// Joint states come many times a second, so this is a few missed samples.
+const JOINTS_STALE_MS: u64 = 3_000;
 
 #[derive(Debug, PartialEq)]
 pub struct Line {
@@ -37,6 +39,15 @@ pub fn lines(info: &DeviceInfo) -> Vec<Line> {
             .iter()
             .map(|f| format!("{} {}", level_text(f.level), f.name));
         push_list(&mut out, head, faults, d.not_ok_total);
+    }
+    if let Some(j) = &info.joints {
+        let count = j.total.to_string();
+        let head = headline("Joints", &count, j.age_ms, JOINTS_STALE_MS);
+        let positions = j.positions.iter().map(|joint| match joint.position {
+            Some(p) => format!("{} {p:.3}", joint.name),
+            None => format!("{} unknown", joint.name),
+        });
+        push_list(&mut out, head, positions, j.total);
     }
     out
 }
@@ -106,7 +117,7 @@ fn level_text(level: DiagnosticLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vantage_protocol::telemetry::DiagnosticFault;
+    use vantage_protocol::telemetry::{DiagnosticFault, JointPosition, Joints};
 
     fn info() -> DeviceInfo {
         DeviceInfo {
@@ -118,6 +129,7 @@ mod tests {
             stop_latched: None,
             battery: None,
             diagnostics: None,
+            joints: None,
         }
     }
 
@@ -204,6 +216,31 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(lines(&info), [line(text, false)]);
+        }
+    }
+
+    #[test]
+    fn joints_show_positions_by_name() {
+        let mut info = info();
+        let joint = |name: &str, position| JointPosition {
+            name: name.into(),
+            position,
+        };
+        for (age_ms, stale) in [(3_000, false), (3_001, true)] {
+            info.joints = Some(Joints {
+                age_ms: Some(age_ms),
+                positions: vec![joint("elbow", Some(-1.5)), joint("wrist", None)],
+                total: 40,
+            });
+            assert_eq!(
+                lines(&info),
+                [
+                    line("Joints: 40 (3 s ago)", stale),
+                    line("    elbow -1.500", stale),
+                    line("    wrist unknown", stale),
+                    line("    and 38 more", stale),
+                ]
+            );
         }
     }
 }

@@ -5,7 +5,9 @@
 
 use std::ffi::c_char;
 
-use vantage_protocol::telemetry::{Battery, DiagnosticFault, DiagnosticLevel, Diagnostics};
+use vantage_protocol::telemetry::{
+    Battery, DiagnosticFault, DiagnosticLevel, Diagnostics, JointPosition, Joints,
+};
 use vantage_signalling::peer::RawFrame;
 use vantage_signalling::robot_media::PixelFormat;
 
@@ -89,6 +91,7 @@ pub fn battery(age_ms: u64, percentage: f32, voltage: f32, status: u8) -> Batter
 /// Limits on what another node's message adds to telemetry.
 const MAX_NAME_CHARS: usize = 64;
 const MAX_FAULTS: usize = 16;
+const MAX_JOINTS: usize = 32;
 
 /// A name from a message, fit to send and show: one line, no control characters,
 /// and cut to [`MAX_NAME_CHARS`].
@@ -149,6 +152,31 @@ pub fn diagnostics<'a>(
     }
 }
 
+/// Summarise the names and positions of a `sensor_msgs/JointState`, whose position
+/// array may be empty.
+pub fn joints<'a>(
+    age_ms: u64,
+    names: impl ExactSizeIterator<Item = &'a [c_char]>,
+    positions: &[f64],
+) -> Joints {
+    Joints {
+        age_ms: Some(age_ms),
+        total: names.len() as u32,
+        positions: names
+            .take(MAX_JOINTS)
+            .enumerate()
+            .map(|(i, raw)| JointPosition {
+                name: name(raw),
+                // Checked as f32, which a huge f64 overflows.
+                position: positions
+                    .get(i)
+                    .map(|&p| p as f32)
+                    .filter(|p| p.is_finite()),
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +234,35 @@ mod tests {
         let many = summary(&many);
         assert_eq!((many.not_ok.len(), many.not_ok_total), (16, 1001));
         assert_eq!(many.not_ok[0], fault(DiagnosticLevel::Error, "last"));
+    }
+
+    #[test]
+    fn joints_without_a_usable_position_are_still_listed() {
+        let names = ["a", "b", "c", "d"].map(raw);
+        let summary = joints(7, names.iter().map(Vec::as_slice), &[1.5, f64::NAN, 1e300]);
+        let positions: Vec<_> = summary.positions.iter().map(|j| j.position).collect();
+        assert_eq!(positions, [Some(1.5), None, None, None]);
+        assert_eq!(
+            (summary.positions[3].name.as_str(), summary.total),
+            ("d", 4)
+        );
+    }
+
+    /// Lane telemetry shares the coordinator's 64 KiB message limit with signalling.
+    #[test]
+    fn the_largest_robot_state_is_small() {
+        // Four bytes a character; `"` and `\` double in JSON but take only two.
+        let long = raw(&"🤖".repeat(1000));
+        let faults = diagnostics(u64::MAX, (0..10_000).map(|_| (3, long.as_slice())));
+        let joints = joints(
+            u64::MAX,
+            (0..10_000).map(|_| long.as_slice()),
+            &[f64::from(f32::MIN_POSITIVE); 10_000],
+        );
+        assert_eq!((joints.positions.len(), joints.total), (32, 10_000));
+        let bytes = vantage_protocol::codec::encode(&faults).unwrap().len()
+            + vantage_protocol::codec::encode(&joints).unwrap().len();
+        assert!(bytes < 20_000, "{bytes}");
     }
 
     #[test]
