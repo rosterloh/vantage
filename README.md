@@ -576,16 +576,15 @@ RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-robot
 Point `OTEL_EXPORTER_OTLP_ENDPOINT` at Grafana Alloy or the OpenTelemetry Collector —
 from there traces land in Tempo, logs in Loki, and metrics in Prometheus/Mimir. **Use
 `http://`:** the binaries are built without TLS for OTLP, so they cannot export straight
-to Grafana Cloud, and an `https://` endpoint crashes the coordinator and robot at
-startup. These standard OTLP variables apply:
+to Grafana Cloud. With an `https://` endpoint they log an error and run without export.
+These standard OTLP variables apply:
 
 | Variable                      | Purpose |
 |-------------------------------|---------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/gRPC endpoint; **presence enables export** (e.g. `http://localhost:4317`). |
 | `OTEL_EXPORTER_OTLP_HEADERS`  | Extra headers, e.g. `Authorization=Basic%20<base64>` for a collector that needs auth. |
 | `OTEL_RESOURCE_ATTRIBUTES`    | Extra resource attributes, e.g. `host.name=robot-1` to tell robots apart. |
-
-`service.name` is always `vantage-<binary>`; `OTEL_SERVICE_NAME` has no effect.
+| `OTEL_SERVICE_NAME`           | Override the `service.name` (defaults to `vantage-<binary>`). |
 
 Main metrics: `vantage.robot.{cpu_percent,mem_used_mb,mem_total_mb,uptime_s,temperature_celsius,frames_published}`,
 `vantage.coordinator.{robots_online,sessions_active}`,

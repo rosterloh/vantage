@@ -23,9 +23,9 @@ vantage-{coordinator,robot,client}  --OTLP/gRPC :4317-->  Collector  --OTLP/HTTP
 3. In Grafana, **Dashboards → New → Import**, upload `grafana-dashboard.json`, and
    pick your Grafana Cloud Prometheus data source when prompted.
 
-The collector is required: the binaries export OTLP over plain-text gRPC only. An
-`https://` endpoint such as the Grafana Cloud gateway crashes the coordinator and robot
-at startup. The collector also batches, adds host resource attributes, and keeps the
+The collector is required: the binaries export OTLP over plain-text gRPC only.
+With an `https://` endpoint such as the Grafana Cloud gateway they log an error and run
+without export. The collector also batches, adds host resource attributes, and keeps the
 gateway token out of every robot. Those host attributes describe the collector's
 machine, so when several robots share one collector, set
 `OTEL_RESOURCE_ATTRIBUTES=host.name=<robot>` on each.

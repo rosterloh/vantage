@@ -7,8 +7,9 @@
 //! enabled. When the variable is unset it falls back to the previous behaviour:
 //! plain `RUST_LOG`-filtered logging on stderr, with zero export machinery started.
 //!
-//! `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_RESOURCE_ATTRIBUTES` apply too.
-//! `OTEL_SERVICE_NAME` does not: the name passed to [`init`] wins.
+//! Standard OTLP environment variables apply, e.g. `OTEL_EXPORTER_OTLP_HEADERS`,
+//! `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` (overrides the name passed
+//! to [`init`]).
 //!
 //! The returned [`OtelGuard`] must be kept alive for the whole process; dropping
 //! it flushes and shuts down the exporters.
@@ -66,11 +67,11 @@ pub fn init(service_name: &str) -> OtelGuard {
 }
 
 fn otlp_endpoint() -> Option<String> {
-    parse_endpoint(std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok())
+    non_blank(std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok())
 }
 
-/// A blank or whitespace-only endpoint counts as "not configured".
-fn parse_endpoint(raw: Option<String>) -> Option<String> {
+/// A blank or whitespace-only variable counts as "not configured".
+fn non_blank(raw: Option<String>) -> Option<String> {
     raw.filter(|v| !v.trim().is_empty())
 }
 
@@ -87,11 +88,34 @@ fn init_otlp(service_name: &str, endpoint: &str) -> Result<OtelGuard, Box<dyn st
         .enable_all()
         .thread_name("otel-export")
         .build()?;
+    match install_otlp(&runtime, service_name, endpoint) {
+        Ok((tracer, logger, meter)) => Ok(OtelGuard {
+            providers: Some(Providers {
+                tracer,
+                logger,
+                meter,
+                runtime,
+            }),
+        }),
+        Err(e) => {
+            // A plain drop blocks, which panics when `main` is async.
+            runtime.shutdown_background();
+            Err(e)
+        }
+    }
+}
+
+type SdkProviders = (SdkTracerProvider, SdkLoggerProvider, SdkMeterProvider);
+
+/// Build the exporters on `runtime` and install the global providers and subscriber.
+fn install_otlp(
+    runtime: &tokio::runtime::Runtime,
+    service_name: &str,
+    endpoint: &str,
+) -> Result<SdkProviders, Box<dyn std::error::Error>> {
     let _enter = runtime.enter();
 
-    let resource = Resource::builder()
-        .with_service_name(service_name.to_string())
-        .build();
+    let resource = resource(service_name, std::env::var("OTEL_SERVICE_NAME").ok());
 
     let span_exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
@@ -137,16 +161,16 @@ fn init_otlp(service_name: &str, endpoint: &str) -> Result<OtelGuard, Box<dyn st
         .with(log_layer.with_filter(otel_filter()))
         .init();
 
-    tracing::info!(%endpoint, service = service_name, "opentelemetry export enabled (otlp/grpc)");
+    tracing::info!(%endpoint, "opentelemetry export enabled (otlp/grpc)");
 
-    Ok(OtelGuard {
-        providers: Some(Providers {
-            tracer: tracer_provider,
-            logger: logger_provider,
-            meter: meter_provider,
-            runtime,
-        }),
-    })
+    Ok((tracer_provider, logger_provider, meter_provider))
+}
+
+/// `with_service_name` beats the SDK's own reading of `OTEL_SERVICE_NAME`, so the
+/// override is applied here.
+fn resource(service_name: &str, name_override: Option<String>) -> Resource {
+    let name = non_blank(name_override).unwrap_or_else(|| service_name.to_string());
+    Resource::builder().with_service_name(name).build()
 }
 
 /// Filter for the export layers: honour RUST_LOG (default `info`) but silence the
@@ -183,20 +207,39 @@ impl Drop for OtelGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_endpoint;
+    use super::*;
 
     #[test]
     fn blank_endpoint_is_disabled() {
-        assert_eq!(parse_endpoint(None), None);
-        assert_eq!(parse_endpoint(Some(String::new())), None);
-        assert_eq!(parse_endpoint(Some("   ".into())), None);
+        assert_eq!(non_blank(None), None);
+        assert_eq!(non_blank(Some(String::new())), None);
+        assert_eq!(non_blank(Some("   ".into())), None);
     }
 
     #[test]
     fn real_endpoint_is_kept() {
         assert_eq!(
-            parse_endpoint(Some("http://localhost:4317".into())),
+            non_blank(Some("http://localhost:4317".into())),
             Some("http://localhost:4317".into())
         );
+    }
+
+    #[test]
+    fn service_name_env_overrides_the_default() {
+        let name = |env: Option<&str>| {
+            resource("vantage-robot", env.map(Into::into))
+                .get(&opentelemetry::Key::new("service.name"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(name(None), "vantage-robot");
+        assert_eq!(name(Some(" ")), "vantage-robot");
+        assert_eq!(name(Some("atlas")), "atlas");
+    }
+
+    /// The coordinator and robot call `init` from an async `main`.
+    #[tokio::test]
+    async fn failed_setup_in_async_main_is_an_error_not_a_panic() {
+        assert!(init_otlp("t", "https://localhost:4317").is_err());
     }
 }
