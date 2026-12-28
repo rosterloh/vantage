@@ -2,7 +2,7 @@
 //! libraries: Fast DDS threads are still using what they destroy.
 #![cfg(feature = "ros")]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -34,20 +34,13 @@ fn check_exit(signal: Option<i32>, env: &[(&str, &str)], status: i32) -> String 
         // both local and lets Fast DDS read its own transport setting.
         .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
         .env("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")
-        // glibc then reports every library it finalises, on stderr.
+        // glibc then reports every library it finalises, on stderr like the log.
         .env("LD_DEBUG", "files")
         .envs(env.iter().copied())
-        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let pid = robot.id();
-    let mut stderr = robot.stderr.take().unwrap();
-    let stderr = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        stderr.read_to_end(&mut out).unwrap();
-        String::from_utf8_lossy(&out).into_owned()
-    });
     // A hang fails the test instead of blocking it.
     let (done, waiting) = mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
@@ -57,28 +50,29 @@ fn check_exit(signal: Option<i32>, env: &[(&str, &str)], status: i32) -> String 
         }
     });
 
-    let mut log = String::new();
-    for line in BufReader::new(robot.stdout.take().unwrap()).lines() {
-        let line = line.unwrap();
-        // The robot logs every 30th frame, so this is retried until it is ready.
+    let mut output = String::new();
+    for line in BufReader::new(robot.stderr.take().unwrap()).split(b'\n') {
+        let line = String::from_utf8_lossy(&line.unwrap()).into_owned();
+        // Only at a log line, not glibc's. The robot logs every 30th frame, so this
+        // is retried until it is ready.
         if let Some(signal) = signal
+            && line.contains("INFO")
             && catches(pid, signal)
         {
             // SAFETY: as above.
             unsafe { libc::kill(pid as i32, signal) };
         }
-        log.push_str(&line);
-        log.push('\n');
+        output.push_str(&line);
+        output.push('\n');
     }
     drop(done);
     watchdog.join().unwrap();
     let exit = robot.wait().unwrap();
-    let stderr = stderr.join().unwrap();
-    assert_eq!(exit.code(), Some(status), "{exit}\n{log}");
+    assert_eq!(exit.code(), Some(status), "{exit}\n{output}");
 
     // GStreamer's plugin scanner inherits LD_DEBUG, so match on the robot's pid.
     let ros_lib = |what: &str| {
-        stderr.lines().any(|l| {
+        output.lines().any(|l| {
             l.trim_start().starts_with(&format!("{pid}:"))
                 && l.contains(what)
                 && l.contains("librmw_fastrtps")
@@ -86,7 +80,7 @@ fn check_exit(signal: Option<i32>, env: &[(&str, &str)], status: i32) -> String 
     };
     assert!(ros_lib("calling init"), "LD_DEBUG reported nothing");
     assert!(!ros_lib("calling fini"), "global destructors ran");
-    log + &stderr
+    output
 }
 
 #[test]

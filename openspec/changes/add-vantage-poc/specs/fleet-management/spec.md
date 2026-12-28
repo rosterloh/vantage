@@ -30,10 +30,16 @@ self-reported counts, so the numbers stay accurate as connections drop.
 - **THEN** the coordinator eventually reconciles the session and the consumer count decreases
 
 ### Requirement: TURN credential provisioning
-The coordinator SHALL provide ICE server configuration (STUN and TURN) to peers. For
-the PoC this MAY be static TURN credentials; ephemeral credentials are deferred.
+The coordinator SHALL provide STUN server configuration to every peer, and the TURN
+relay to robots only. TURN credentials SHALL be time-limited when a shared secret is
+configured, and MAY be static otherwise.
 
-#### Scenario: Peer obtains ICE servers
-- **GIVEN** a peer is about to establish a connection
-- **WHEN** it requests ICE configuration
+#### Scenario: Robot obtains ICE servers
+- **GIVEN** a TURN server is configured and a robot is about to establish a connection
+- **WHEN** it requests ICE configuration with its robot id
 - **THEN** it receives the STUN and TURN server details needed for ICE
+
+#### Scenario: Operator obtains ICE servers
+- **GIVEN** an operator's client is about to establish a connection
+- **WHEN** it requests ICE configuration
+- **THEN** it receives STUN servers only

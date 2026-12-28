@@ -8,7 +8,7 @@ Grafana Cloud and viewing them.
 | File | What it is |
 |------|------------|
 | [`otel-collector-grafana-cloud.yaml`](otel-collector-grafana-cloud.yaml) | OpenTelemetry Collector config: OTLP in (from the Vantage apps) → Grafana Cloud's unified OTLP gateway out. |
-| [`grafana-dashboard.json`](grafana-dashboard.json) | Importable Grafana dashboard for the emitted metrics. |
+| [`grafana-dashboard.json`](grafana-dashboard.json) | Importable Grafana dashboard for the basic robot, fleet and client metrics. It has no panels for the [connection and stream metrics](#connection-and-stream-metrics). |
 
 ## Wiring
 
@@ -23,10 +23,12 @@ vantage-{coordinator,robot,client}  --OTLP/gRPC :4317-->  Collector  --OTLP/HTTP
 3. In Grafana, **Dashboards → New → Import**, upload `grafana-dashboard.json`, and
    pick your Grafana Cloud Prometheus data source when prompted.
 
-You can also skip the collector and set `OTEL_EXPORTER_OTLP_ENDPOINT` /
-`OTEL_EXPORTER_OTLP_HEADERS` on the apps to point straight at the Grafana Cloud
-OTLP gateway — the collector is preferred because it batches, adds host resource
-attributes, and keeps the gateway token out of every robot.
+The collector is required: the binaries export OTLP over plain-text gRPC only.
+With an `https://` endpoint such as the Grafana Cloud gateway they log an error and run
+without export. The collector also batches, adds host resource attributes, and keeps the
+gateway token out of every robot. Those host attributes describe the collector's
+machine, so when several robots share one collector, set
+`OTEL_RESOURCE_ATTRIBUTES=host.name=<robot>` on each.
 
 ## A note on metric names
 
@@ -44,6 +46,13 @@ If your stack is configured to append OTLP **unit** suffixes as well, names may
 differ (e.g. `..._percent`, `..._mb`); adjust the panel queries or disable that
 option on the OTLP endpoint.
 
+## When robot metrics are missing
+
+- The device gauges (CPU, memory, temperature, uptime) are recorded only while the robot
+  is connected to the coordinator, not when it serves LAN clients alone.
+- `vantage.robot.frames_published` counts frames the robot captures itself, so it stays
+  at zero with `VANTAGE_VIDEO_SOURCE=ros`.
+
 ## Connection and stream metrics
 
 Each client dial reports when it reached each checkpoint, in ms from dial start:
@@ -53,14 +62,17 @@ to the coordinator in its `DialReport` (`timings`), and both sides record:
 
 | Instrument | Attributes | Meaning |
 |------------|------------|---------|
+| `vantage.{client,coordinator}.dial_reports` (counter) | `stage`, `local_candidate`, `remote_candidate` (+ `path` on the client) | Dials, by furthest stage reached (`Ready` is success) and ICE candidate types |
+| `vantage.{client,coordinator}.dial_duration` (histogram, ms) | as above | Dial start to the report |
 | `vantage.{client,coordinator}.dial_stage_duration` (histogram, ms) | `stage` (+ `path` on the client) | Time from the previous checkpoint to this one |
 | `vantage.{client,coordinator}.time_to_first_frame` (histogram, ms) | `path` on the client | Dial start to first decoded frame |
 
 A slow `offer` stage points at the coordinator or robot; slow `ice`/`dtls` at the
 network path. The coordinator only sees dials that went through it, while the
 client's own metrics also include LAN (`path=lan`) dials. A dial waits up to 5 s
-for the first frame before it reports; a session that ends before that reports
-nothing.
+for the first frame before it reports, and that wait counts in `dial_duration`. A
+session that ends before then reports nothing. A failed dial reports at once, without
+its `ice` and `dtls` stages. `ssh-proxy` and `tunnel` dials are never reported.
 
 While streaming, the client samples webrtcbin stats every 2 s and the robot
 samples each viewer every second:

@@ -53,8 +53,9 @@ require:
 working directory is picked up automatically (the real process environment still
 overrides it). See `.env.example` for the keys. `.env` is gitignored — never commit
 real credentials. The robot and client read `VANTAGE_COORDINATOR` from the process
-environment (export it or prefix the command); they don't need the TURN vars (they
-fetch ICE config from the coordinator's `/ice`).
+environment (export it or prefix the command), unless started through mise, which loads
+`.env` for them. They don't need the TURN vars (they fetch ICE config from the
+coordinator's `/ice`).
 
 `vantage-protocol::IceServer` already models multiple `urls` and the `/ice` payload
 is a JSON array, so lifting limitation 1 (and adding more STUN/TURN entries) is a
@@ -96,8 +97,10 @@ current code and needs no API key:
    ```bash
    RUST_LOG=info cargo run -p vantage-coordinator
    ```
-   `curl -s localhost:8080/ice` should now show both the STUN entry and your TURN
-   entry (with `username`/`credential`).
+   `curl -s 'localhost:8080/ice?robot=robot-1'` should now show both the STUN entry and
+   your TURN entry (with `username`/`credential`). Without `?robot=` it shows only STUN,
+   as operators get no relay. If `VANTAGE_COORDINATOR_TOKEN` is set, add
+   `-H "Authorization: Bearer $VANTAGE_COORDINATOR_TOKEN"`.
 
 ---
 
@@ -197,6 +200,8 @@ From any machine (coturn ships `turnutils_uclient`):
 
 ```bash
 turnutils_uclient -v -u vantage -w CHANGE_ME_STRONG_PASSWORD -p 3478 YOUR.PUBLIC.IP.ADDR
+# with use-auth-secret:
+turnutils_uclient -v -u vantage -W CHANGE_ME_LONG_RANDOM_SECRET -p 3478 YOUR.PUBLIC.IP.ADDR
 ```
 
 A successful run allocates a relay address and exchanges test packets. You can also
@@ -209,12 +214,13 @@ page and confirm a `relay` candidate appears.
 ## Forcing the relay path in an end-to-end test
 
 ICE prefers direct paths, so on a LAN it will never pick the relay on its own. To
-prove the relay actually works, force `relay`-only ICE (see the foundation plan,
-Task 12, step 3): gate `ice-transport-policy=relay` on `webrtcbin` behind an env
-flag (e.g. `VANTAGE_FORCE_RELAY=1`), or firewall-drop host/srflx candidates. Then run
-coordinator + robot + client with the TURN env set and confirm telemetry still
-flows and the selected candidate pair is `relay`.
+prove the relay actually works, set `VANTAGE_FORCE_RELAY=1` on the **robot**, which
+restricts it to relay candidates. Then run coordinator + robot + client with the TURN
+env set on the coordinator, and confirm that telemetry still flows and that the
+coordinator's `dial report` log line has `remote_candidate=relay`.
 
-Set `VANTAGE_FORCE_RELAY=1` on the **robot**: operators have no TURN server, so
-the client ignores the flag with a warning. The robot's relay candidate pairs with
-the operator's host or srflx candidates.
+Leave `VANTAGE_DIRECT_SECRET` and `VANTAGE_DIRECT_INSECURE` unset on the robot for the
+test: the coordinator logs no dial report for a client that connects over the LAN path.
+
+Operators have no TURN server, so the client ignores the flag with a warning. The
+robot's relay candidate pairs with the operator's host or srflx candidates.
