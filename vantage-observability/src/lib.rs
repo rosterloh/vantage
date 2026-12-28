@@ -79,6 +79,9 @@ fn non_blank(raw: Option<String>) -> Option<String> {
 fn init_fmt() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        // It reports a failed write with `eprintln!`, which panics if stderr is closed.
+        .log_internal_errors(false)
         .init();
 }
 
@@ -154,7 +157,11 @@ fn install_otlp(
 
     tracing_subscriber::registry()
         // Unchanged stderr behaviour: still governed by RUST_LOG.
-        .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::from_default_env()))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(EnvFilter::from_default_env()),
+        )
         // Export layers get their own filter so they work even without RUST_LOG,
         // and so the exporter's own transport chatter never feeds back into it.
         .with(trace_layer.with_filter(otel_filter()))
