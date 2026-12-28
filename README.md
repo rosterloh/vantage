@@ -254,6 +254,7 @@ beside the video. Each topic is off until its variable names one:
 | Variable (robot) | Topic type | Shown | Stale after |
 |------------------|------------|-------|-------------|
 | `VANTAGE_ROS_BATTERY_TOPIC` | `sensor_msgs/BatteryState` | charge, voltage, charging or not | 30 s |
+| `VANTAGE_ROS_DIAGNOSTICS_TOPIC` | `diagnostic_msgs/DiagnosticArray` | worst level, and the names of anything not OK | 5 s |
 
 - **Once a second.** The robot keeps only the newest message on each topic and sends
   a summary of it with the telemetry.
@@ -263,8 +264,14 @@ beside the video. Each topic is off until its variable names one:
   received yet".
 - **Unmeasured values are unknown**, never zero. That includes a charge outside the
   0 to 1 that `BatteryState` defines: a driver that sends 0 to 100 shows no charge.
+- **Use an aggregated diagnostics topic**, normally `/diagnostics_agg`. Several nodes
+  publish on `/diagnostics`, each with only its own components, and only the newest
+  message is shown, so one node's OK would replace another's error.
+- **Diagnostic levels** rank OK, WARN, STALE, ERROR. An unknown level counts as ERROR.
+- **Names and lists from other nodes are cut**: names to 64 characters, and
+  diagnostics to the 16 most severe entries. The client says how many are left out.
 - On the [control lane](#control-lane-through-the-coordinator) the same data is in
-  `info.battery`, missing or `null` when the topic is not set up.
+  `info.battery` and `info.diagnostics`, missing or `null` when the topic is not set up.
 
 ## SSH over WebRTC
 

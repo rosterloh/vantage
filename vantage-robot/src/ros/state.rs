@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rclrs::{IntoPrimitiveOptions, Node};
+use ros_env::diagnostic_msgs::msg::rmw::DiagnosticArray;
 use ros_env::sensor_msgs::msg::rmw::BatteryState;
 use rosidl_runtime_rs::Message;
 
@@ -53,10 +54,16 @@ pub fn subscribe(node: &Node) -> Result<RobotState> {
     #[cfg(test)]
     let _ = tests::BRIDGE_NODE.set(node.clone());
     let battery = Latest::<BatteryState>::subscribe(node, "VANTAGE_ROS_BATTERY_TOPIC")?;
+    let diagnostics = Latest::<DiagnosticArray>::subscribe(node, "VANTAGE_ROS_DIAGNOSTICS_TOPIC")?;
     Ok(Arc::new(move |info| {
         info.battery = battery.as_ref().map(|latest| {
             latest.read(|age, m| {
                 convert::battery(age, m.percentage, m.voltage, m.power_supply_status)
+            })
+        });
+        info.diagnostics = diagnostics.as_ref().map(|latest| {
+            latest.read(|age, m| {
+                convert::diagnostics(age, m.status.iter().map(|s| (s.level, &*s.name)))
             })
         });
     }))
@@ -68,10 +75,12 @@ mod tests {
     use std::sync::OnceLock;
     use std::time::Duration;
 
+    use ros_env::diagnostic_msgs::msg::rmw::DiagnosticStatus;
+    use rosidl_runtime_rs::Sequence;
     use tokio::net::TcpListener;
     use vantage_protocol::SessionId;
     use vantage_protocol::signalling::{RobotMsg, ServerMsg};
-    use vantage_protocol::telemetry::{Battery, DeviceInfo};
+    use vantage_protocol::telemetry::{Battery, DeviceInfo, DiagnosticLevel, Diagnostics};
     use vantage_signalling::ws::{PeerWs, PeerWsRx};
 
     use super::*;
@@ -103,6 +112,7 @@ mod tests {
             .arg("ros::state::tests::published_state_reaches_an_operator")
             .env(CHILD, "1")
             .env("VANTAGE_ROS_BATTERY_TOPIC", "/test/battery")
+            .env("VANTAGE_ROS_DIAGNOSTICS_TOPIC", "/test/diagnostics")
             .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
             .env("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")
             .stderr(Stdio::inherit())
@@ -144,10 +154,14 @@ mod tests {
             // Set up but silent is not the same as not set up.
             let info = telemetry(&mut rx).await;
             assert_eq!(info.battery, Some(Battery::default()));
+            assert_eq!(info.diagnostics, Some(Diagnostics::default()));
 
             let node = BRIDGE_NODE.get().unwrap();
             let battery = node
                 .create_publisher::<BatteryState>("/test/battery")
+                .unwrap();
+            let diagnostics = node
+                .create_publisher::<DiagnosticArray>("/test/diagnostics")
                 .unwrap();
             let info = loop {
                 // Repeats because the subscriptions are best effort.
@@ -159,8 +173,25 @@ mod tests {
                         ..Default::default()
                     })
                     .unwrap();
+                let status = |level, name: &str| DiagnosticStatus {
+                    level,
+                    name: name.into(),
+                    ..Default::default()
+                };
+                diagnostics
+                    .publish(&DiagnosticArray {
+                        status: Sequence::from_iter([
+                            status(DiagnosticStatus::OK, "camera"),
+                            status(DiagnosticStatus::WARN, "arm"),
+                        ]),
+                        ..Default::default()
+                    })
+                    .unwrap();
                 let info = telemetry(&mut rx).await;
-                let received = [info.battery.as_ref().unwrap().age_ms];
+                let received = [
+                    info.battery.as_ref().unwrap().age_ms,
+                    info.diagnostics.as_ref().unwrap().age_ms,
+                ];
                 if received.iter().all(Option::is_some) {
                     break info;
                 }
@@ -169,6 +200,11 @@ mod tests {
             assert_eq!(battery.charge_percent, Some(50.0));
             assert_eq!(battery.voltage, None);
             assert_eq!(battery.charging, Some(true));
+
+            let diagnostics = info.diagnostics.unwrap();
+            assert_eq!(diagnostics.worst, Some(DiagnosticLevel::Warn));
+            assert_eq!(diagnostics.not_ok.len(), 1);
+            assert_eq!(diagnostics.not_ok[0].name, "arm");
 
             // Nothing is published any more, so the values only get older.
             let later = telemetry(&mut rx).await.battery.unwrap();

@@ -1,10 +1,12 @@
 //! The robot's own state as lines of text, for the window and the headless log.
 
-use vantage_protocol::telemetry::{Battery, DeviceInfo};
+use vantage_protocol::telemetry::{Battery, DeviceInfo, DiagnosticLevel, Diagnostics};
 
 /// Values older than this are out of date. Batteries change slowly and some
 /// drivers report them only every 10 s or so.
 const BATTERY_STALE_MS: u64 = 30_000;
+/// Diagnostics come once a second by convention.
+const DIAGNOSTICS_STALE_MS: u64 = 5_000;
 
 #[derive(Debug, PartialEq)]
 pub struct Line {
@@ -23,7 +25,40 @@ pub fn lines(info: &DeviceInfo) -> Vec<Line> {
             BATTERY_STALE_MS,
         ));
     }
+    if let Some(d) = &info.diagnostics {
+        let head = headline(
+            "Diagnostics",
+            &diagnostics_text(d),
+            d.age_ms,
+            DIAGNOSTICS_STALE_MS,
+        );
+        let faults = d
+            .not_ok
+            .iter()
+            .map(|f| format!("{} {}", level_text(f.level), f.name));
+        push_list(&mut out, head, faults, d.not_ok_total);
+    }
     out
+}
+
+/// A headline and the entries under it, saying how many of `total` are left out.
+fn push_list(
+    out: &mut Vec<Line>,
+    head: Line,
+    entries: impl ExactSizeIterator<Item = String>,
+    total: u32,
+) {
+    let stale = head.stale;
+    let left_out = total.saturating_sub(entries.len() as u32);
+    out.push(head);
+    out.extend(
+        entries
+            .chain((left_out > 0).then(|| format!("and {left_out} more")))
+            .map(|entry| Line {
+                text: format!("    {entry}"),
+                stale,
+            }),
+    );
 }
 
 fn headline(what: &str, value: &str, age_ms: Option<u64>, stale_ms: u64) -> Line {
@@ -51,9 +86,27 @@ fn battery_text(b: &Battery) -> String {
     .join(", ")
 }
 
+fn diagnostics_text(d: &Diagnostics) -> String {
+    match d.worst {
+        None => "no components listed".into(),
+        Some(DiagnosticLevel::Ok) => "all OK".into(),
+        Some(worst) => format!("{}, {} not OK", level_text(worst), d.not_ok_total),
+    }
+}
+
+fn level_text(level: DiagnosticLevel) -> &'static str {
+    match level {
+        DiagnosticLevel::Ok => "OK",
+        DiagnosticLevel::Warn => "WARN",
+        DiagnosticLevel::Stale => "STALE",
+        DiagnosticLevel::Error => "ERROR",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vantage_protocol::telemetry::DiagnosticFault;
 
     fn info() -> DeviceInfo {
         DeviceInfo {
@@ -64,6 +117,7 @@ mod tests {
             uptime_s: 4,
             stop_latched: None,
             battery: None,
+            diagnostics: None,
         }
     }
 
@@ -114,5 +168,42 @@ mod tests {
         });
         let unknown = "Battery: charge unknown, voltage unknown, charging unknown (0 s ago)";
         assert_eq!(lines(&info), [line(unknown, false)]);
+    }
+
+    #[test]
+    fn diagnostics_list_what_is_not_ok_and_go_stale_together() {
+        let mut info = info();
+        let mut diagnostics = Diagnostics {
+            age_ms: Some(1_000),
+            worst: Some(DiagnosticLevel::Error),
+            not_ok: vec![DiagnosticFault {
+                level: DiagnosticLevel::Error,
+                name: "arm".into(),
+            }],
+            not_ok_total: 3,
+        };
+        for (age_ms, stale) in [(5_000, false), (5_001, true)] {
+            diagnostics.age_ms = Some(age_ms);
+            info.diagnostics = Some(diagnostics.clone());
+            assert_eq!(
+                lines(&info),
+                [
+                    line("Diagnostics: ERROR, 3 not OK (5 s ago)", stale),
+                    line("    ERROR arm", stale),
+                    line("    and 2 more", stale),
+                ]
+            );
+        }
+        for (worst, text) in [
+            (None, "Diagnostics: no components listed (0 s ago)"),
+            (Some(DiagnosticLevel::Ok), "Diagnostics: all OK (0 s ago)"),
+        ] {
+            info.diagnostics = Some(Diagnostics {
+                age_ms: Some(0),
+                worst,
+                ..Default::default()
+            });
+            assert_eq!(lines(&info), [line(text, false)]);
+        }
     }
 }

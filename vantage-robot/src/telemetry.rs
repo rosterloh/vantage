@@ -53,6 +53,7 @@ impl Sampler {
             uptime_s: System::uptime().unwrap_or(0),
             stop_latched: Some(stop_latched),
             battery: None,
+            diagnostics: None,
         };
         if let Some(add) = &self.robot_state {
             add(&mut info);

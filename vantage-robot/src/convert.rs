@@ -3,7 +3,9 @@
 //! types; this module never references `rclrs`/`sensor_msgs`, so it compiles and tests in the
 //! default (ROS-free) lane.
 
-use vantage_protocol::telemetry::Battery;
+use std::ffi::c_char;
+
+use vantage_protocol::telemetry::{Battery, DiagnosticFault, DiagnosticLevel, Diagnostics};
 use vantage_signalling::peer::RawFrame;
 use vantage_signalling::robot_media::PixelFormat;
 
@@ -84,9 +86,127 @@ pub fn battery(age_ms: u64, percentage: f32, voltage: f32, status: u8) -> Batter
     }
 }
 
+/// Limits on what another node's message adds to telemetry.
+const MAX_NAME_CHARS: usize = 64;
+const MAX_FAULTS: usize = 16;
+
+/// A name from a message, fit to send and show: one line, no control characters,
+/// and cut to [`MAX_NAME_CHARS`].
+fn name(raw: &[c_char]) -> String {
+    // A character takes at most 4 bytes; look at just enough to see one too many.
+    let bytes: Vec<u8> = raw
+        .iter()
+        .take((MAX_NAME_CHARS + 1) * 4)
+        .map(|&c| c as u8)
+        .collect();
+    let mut name: String = String::from_utf8_lossy(&bytes)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_NAME_CHARS + 1)
+        .collect();
+    if let Some((cut, _)) = name.char_indices().nth(MAX_NAME_CHARS) {
+        name.truncate(cut);
+        name.pop();
+        name.push('…');
+    }
+    name
+}
+
+/// Summarise the `(level, name)` of each status in a `diagnostic_msgs/DiagnosticArray`.
+pub fn diagnostics<'a>(
+    age_ms: u64,
+    statuses: impl Iterator<Item = (u8, &'a [c_char])>,
+) -> Diagnostics {
+    let mut worst = None;
+    let mut not_ok = vec![];
+    for (level, raw) in statuses {
+        let level = match level {
+            0 => DiagnosticLevel::Ok,
+            1 => DiagnosticLevel::Warn,
+            3 => DiagnosticLevel::Stale,
+            // 2, or a level that doesn't exist, which is a fault too.
+            _ => DiagnosticLevel::Error,
+        };
+        worst = worst.max(Some(level));
+        if level != DiagnosticLevel::Ok {
+            not_ok.push((level, raw));
+        }
+    }
+    let not_ok_total = not_ok.len() as u32;
+    not_ok.sort_by_key(|&(level, _)| std::cmp::Reverse(level));
+    Diagnostics {
+        age_ms: Some(age_ms),
+        worst,
+        not_ok: not_ok
+            .into_iter()
+            .take(MAX_FAULTS)
+            .map(|(level, raw)| DiagnosticFault {
+                level,
+                name: name(raw),
+            })
+            .collect(),
+        not_ok_total,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw(name: &str) -> Vec<c_char> {
+        name.bytes().map(|b| b as c_char).collect()
+    }
+
+    #[test]
+    fn names_are_cut_and_kept_on_one_line() {
+        assert_eq!(name(&raw("left\nwheel\u{1b}[31m")), "left wheel [31m");
+        assert_eq!(name(&[-1i8 as c_char, b'a' as c_char]), "\u{fffd}a");
+        for c in ["x", "é", "🤖"] {
+            assert_eq!(name(&raw(&c.repeat(64))), c.repeat(64));
+            assert_eq!(name(&raw(&c.repeat(100_000))), c.repeat(63) + "…");
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_the_worst_level_and_what_is_not_ok() {
+        let summary = |levels: &[(u8, &str)]| {
+            let names: Vec<_> = levels.iter().map(|(l, n)| (*l, raw(n))).collect();
+            diagnostics(7, names.iter().map(|(l, n)| (*l, n.as_slice())))
+        };
+        let fault = |level, name: &str| DiagnosticFault {
+            level,
+            name: name.into(),
+        };
+        assert_eq!(summary(&[]).worst, None);
+        assert_eq!(summary(&[(0, "a")]).worst, Some(DiagnosticLevel::Ok));
+        assert_eq!(
+            summary(&[
+                (1, "warn"),
+                (0, "ok"),
+                (3, "stale"),
+                (2, "error"),
+                (9, "odd")
+            ]),
+            Diagnostics {
+                age_ms: Some(7),
+                worst: Some(DiagnosticLevel::Error),
+                not_ok: vec![
+                    fault(DiagnosticLevel::Error, "error"),
+                    fault(DiagnosticLevel::Error, "odd"),
+                    fault(DiagnosticLevel::Stale, "stale"),
+                    fault(DiagnosticLevel::Warn, "warn"),
+                ],
+                not_ok_total: 4,
+            }
+        );
+
+        // The list is cut, but the count and the worst entry are not lost.
+        let mut many = vec![(1, "warn"); 1000];
+        many.push((2, "last"));
+        let many = summary(&many);
+        assert_eq!((many.not_ok.len(), many.not_ok_total), (16, 1001));
+        assert_eq!(many.not_ok[0], fault(DiagnosticLevel::Error, "last"));
+    }
 
     #[test]
     fn unmeasured_battery_values_are_missing_and_survive_json() {
