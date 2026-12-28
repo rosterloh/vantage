@@ -383,9 +383,11 @@ without `ros` logs a warning and ignores them):
   states need a topic whose messages list every joint.
 - **Diagnostic levels** rank OK, WARN, STALE, ERROR. An unknown level counts as ERROR.
 - **A fault is listed and counted once.** An aggregator also reports every group, so
-  `/Arm` is left out when something under it, such as `/Arm/motor`, is at least as
-  severe. A group more severe than everything under it stays: something expected may
-  be missing. The worst level always covers every entry.
+  `/Arm` is left out when something under it, such as `/Arm/motor`, explains its
+  level: an entry at least as severe, or a STALE one if the group is only an ERROR
+  because part of it is stale. A group that is missing items it expects (`num_items`)
+  always stays, as nothing else shows that. The worst level covers every entry, so it
+  can be ERROR when the only fault listed is STALE.
 - **Names and lists from other nodes are cut**: names to 64 characters, diagnostics
   to the 16 most severe entries and joints to the first 32. The client says how many
   are left out. A diagnostics path starting with `/` keeps its end, other names their

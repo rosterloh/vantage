@@ -136,13 +136,38 @@ fn diagnostic_name(raw: &[c_char]) -> String {
     std::iter::once('…').chain(end).collect()
 }
 
-/// For each entry, whether one below it (its name plus `/`) is at least as severe.
-/// `/diagnostics_agg` has an entry for every group too, which repeats the worst
-/// level in it.
-fn repeats_a_descendant(entries: &[(DiagnosticLevel, &[c_char])]) -> Vec<bool> {
+/// The parts of a `diagnostic_msgs/DiagnosticStatus` that are summarised.
+#[derive(Clone, Copy)]
+pub struct Status<'a> {
+    pub level: u8,
+    pub name: &'a [c_char],
+    pub message: &'a [c_char],
+}
+
+/// The least severe entry below this one that explains it, or `None` if it has to
+/// be shown whatever is below it. The texts are those of `diagnostic_aggregator`
+/// (4.4.7, ROS 2 Lyrical), as nothing else in the message tells these apart.
+fn explained_by(level: DiagnosticLevel, message: &[c_char]) -> Option<DiagnosticLevel> {
+    let bytes = || message.iter().map(|&c| c as u8);
+    let starts_with = |text: &str| bytes().take(text.len()).eq(text.bytes());
+    if starts_with("Expected ") || starts_with("No items found, expected ") {
+        // A group short of items: no entry stands for the missing ones.
+        None
+    } else if level == DiagnosticLevel::Error && bytes().eq("Error".bytes()) {
+        // Only the level in words: a group is an ERROR if just some of it is STALE.
+        Some(DiagnosticLevel::Stale)
+    } else {
+        Some(level)
+    }
+}
+
+/// For each entry, whether it only repeats one below it (its name plus `/`).
+/// `/diagnostics_agg` has an entry for every group as well as for each component.
+fn repeats_a_descendant(entries: &[(DiagnosticLevel, Status)]) -> Vec<bool> {
     // With `/` sorted before any other byte, an entry's descendants come right after
     // it, so the next name that is severe enough is one of them if any is.
-    let key = |i: usize| entries[i].1.iter().map(|&c| (c != SLASH).then_some(c));
+    let name = |i: usize| entries[i].1.name;
+    let key = |i: usize| name(i).iter().map(|&c| (c != SLASH).then_some(c));
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
 
@@ -150,31 +175,27 @@ fn repeats_a_descendant(entries: &[(DiagnosticLevel, &[c_char])]) -> Vec<bool> {
     // By level: the nearest following name at least that severe.
     let mut next: [Option<&[c_char]>; DiagnosticLevel::Error as usize + 1] = Default::default();
     // Entries with the same name are not below each other.
-    for same_name in order.chunk_by(|&a, &b| entries[a].1 == entries[b].1).rev() {
+    for same_name in order.chunk_by(|&a, &b| name(a) == name(b)).rev() {
         for &i in same_name {
-            let (level, name) = entries[i];
-            repeats[i] = next[level as usize]
-                .and_then(|n| n.strip_prefix(name))
+            repeats[i] = explained_by(entries[i].0, entries[i].1.message)
+                .and_then(|level| next[level as usize])
+                .and_then(|below| below.strip_prefix(name(i)))
                 .is_some_and(|rest| rest.first() == Some(&SLASH));
         }
         for &i in same_name {
-            let (level, name) = entries[i];
-            next[..=level as usize].fill(Some(name));
+            next[..=entries[i].0 as usize].fill(Some(name(i)));
         }
     }
     repeats
 }
 
-/// Summarise the `(level, name)` of each status in a `diagnostic_msgs/DiagnosticArray`.
-/// `worst` covers every entry; the faults leave out groups that only repeat one.
-pub fn diagnostics<'a>(
-    age_ms: u64,
-    statuses: impl Iterator<Item = (u8, &'a [c_char])>,
-) -> Diagnostics {
+/// Summarise the statuses in a `diagnostic_msgs/DiagnosticArray`. `worst` covers
+/// every entry; the faults leave out groups that only repeat one.
+pub fn diagnostics<'a>(age_ms: u64, statuses: impl Iterator<Item = Status<'a>>) -> Diagnostics {
     let mut worst = None;
     let mut not_ok = vec![];
-    for (level, raw) in statuses {
-        let level = match level {
+    for status in statuses {
+        let level = match status.level {
             0 => DiagnosticLevel::Ok,
             1 => DiagnosticLevel::Warn,
             3 => DiagnosticLevel::Stale,
@@ -183,7 +204,7 @@ pub fn diagnostics<'a>(
         };
         worst = worst.max(Some(level));
         if level != DiagnosticLevel::Ok {
-            not_ok.push((level, raw));
+            not_ok.push((level, status));
         }
     }
     let mut repeats = repeats_a_descendant(&not_ok).into_iter();
@@ -196,9 +217,9 @@ pub fn diagnostics<'a>(
         not_ok: not_ok
             .into_iter()
             .take(MAX_FAULTS)
-            .map(|(level, raw)| DiagnosticFault {
+            .map(|(level, status)| DiagnosticFault {
                 level,
-                name: diagnostic_name(raw),
+                name: diagnostic_name(status.name),
             })
             .collect(),
         not_ok_total,
@@ -238,6 +259,20 @@ mod tests {
         name.bytes().map(|b| b as c_char).collect()
     }
 
+    /// The summary of `(level, name, message)` entries.
+    fn summarise(entries: &[(u8, &str, &str)]) -> Diagnostics {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(level, name, message)| (*level, raw(name), raw(message)))
+            .collect();
+        let statuses = entries.iter().map(|(level, name, message)| Status {
+            level: *level,
+            name,
+            message,
+        });
+        diagnostics(7, statuses)
+    }
+
     #[test]
     fn names_are_cut_and_kept_on_one_line() {
         assert_eq!(name(&raw("left\nwheel\u{1b}[31m")), "left wheel [31m");
@@ -251,8 +286,8 @@ mod tests {
     #[test]
     fn diagnostics_report_the_worst_level_and_what_is_not_ok() {
         let summary = |levels: &[(u8, &str)]| {
-            let names: Vec<_> = levels.iter().map(|(l, n)| (*l, raw(n))).collect();
-            diagnostics(7, names.iter().map(|(l, n)| (*l, n.as_slice())))
+            let entries: Vec<_> = levels.iter().map(|&(l, n)| (l, n, "")).collect();
+            summarise(&entries)
         };
         let fault = |level, name: &str| DiagnosticFault {
             level,
@@ -289,34 +324,42 @@ mod tests {
         assert_eq!(many.not_ok[0], fault(DiagnosticLevel::Error, "last"));
     }
 
+    /// Checks the listed faults, that the count matches them, and the worst level.
+    #[track_caller]
+    fn check_faults(
+        entries: &[(u8, &str, &str)],
+        worst: DiagnosticLevel,
+        not_ok: &[(DiagnosticLevel, &str)],
+    ) {
+        let summary = summarise(entries);
+        let listed: Vec<_> = summary
+            .not_ok
+            .iter()
+            .map(|f| (f.level, f.name.as_str()))
+            .collect();
+        assert_eq!(listed, not_ok);
+        assert_eq!(summary.not_ok_total as usize, not_ok.len());
+        assert_eq!(summary.worst, Some(worst));
+    }
+
     #[test]
     fn a_group_that_repeats_a_component_is_not_counted() {
         use DiagnosticLevel::{Error, Stale, Warn};
-        let check = |entries: &[(u8, &str)], worst, not_ok: &[(DiagnosticLevel, &str)]| {
-            let names: Vec<_> = entries.iter().map(|(l, n)| (*l, raw(n))).collect();
-            let summary = diagnostics(7, names.iter().map(|(l, n)| (*l, n.as_slice())));
-            let listed: Vec<_> = summary
-                .not_ok
-                .iter()
-                .map(|f| (f.level, f.name.as_str()))
-                .collect();
-            assert_eq!(listed, not_ok, "{entries:?}");
-            assert_eq!(summary.not_ok_total as usize, not_ok.len(), "{entries:?}");
-            assert_eq!(summary.worst, Some(worst), "{entries:?}");
-        };
         // One faulty component, in either order.
-        let agg = [(1, "/Arm"), (1, "/Arm/motor"), (0, "/Arm/gripper")];
-        check(&agg, Warn, &[(Warn, "/Arm/motor")]);
-        check(&[agg[1], agg[0]], Warn, &[(Warn, "/Arm/motor")]);
+        let group = (1, "/Arm", "Warning");
+        let motor = (1, "/Arm/motor", "hot");
+        let gripper = (0, "/Arm/gripper", "");
+        check_faults(&[group, motor, gripper], Warn, &[(Warn, "/Arm/motor")]);
+        check_faults(&[motor, group], Warn, &[(Warn, "/Arm/motor")]);
         // Nested groups; the severe component is not next to its group.
-        check(
+        check_faults(
             &[
-                (2, "/Robot"),
-                (2, "/Robot/Arm"),
-                (1, "/Robot/Arm/a"),
-                (2, "/Robot/Arm/b"),
-                (1, "/Robot/Base"),
-                (1, "/Robot/Base/wheel"),
+                (2, "/Robot", "Error"),
+                (2, "/Robot/Arm", "Error"),
+                (1, "/Robot/Arm/a", ""),
+                (2, "/Robot/Arm/b", ""),
+                (1, "/Robot/Base", "Warning"),
+                (1, "/Robot/Base/wheel", ""),
             ],
             Error,
             &[
@@ -326,28 +369,90 @@ mod tests {
             ],
         );
         // More severe than anything below it: the group is the reason, once.
-        check(
-            &[(2, "/Robot"), (2, "/Robot/Arm"), (3, "/Robot/Arm/motor")],
+        check_faults(
+            &[
+                (2, "/Robot", "Error"),
+                (2, "/Robot/Arm", "Error"),
+                (1, "/Robot/Arm/motor", ""),
+            ],
             Error,
-            &[(Error, "/Robot/Arm"), (Stale, "/Robot/Arm/motor")],
+            &[(Error, "/Robot/Arm"), (Warn, "/Robot/Arm/motor")],
+        );
+        // An error of its own is not explained by something stale below it.
+        check_faults(
+            &[(2, "/Arm", "no power"), (3, "/Arm/motor", "")],
+            Error,
+            &[(Error, "/Arm"), (Stale, "/Arm/motor")],
         );
         // Whole segments only, also with a byte that sorts before `/` in between.
-        check(
-            &[(1, "/Arm"), (1, "/Arm2")],
+        check_faults(
+            &[(1, "/Arm", ""), (1, "/Arm2", "")],
             Warn,
             &[(Warn, "/Arm"), (Warn, "/Arm2")],
         );
-        check(
-            &[(1, "/Arm"), (1, "/Arm-2"), (1, "/Arm 3"), (1, "/Arm/motor")],
+        check_faults(
+            &[
+                (1, "/Arm", ""),
+                (1, "/Arm-2", ""),
+                (1, "/Arm 3", ""),
+                (1, "/Arm/motor", ""),
+            ],
             Warn,
             &[(Warn, "/Arm-2"), (Warn, "/Arm 3"), (Warn, "/Arm/motor")],
         );
         // The same name twice is two entries, unless both repeat a component.
-        check(&[(1, "/a"), (1, "/a")], Warn, &[(Warn, "/a"), (Warn, "/a")]);
-        check(
-            &[(1, "/a"), (1, "/a"), (1, "/a/b")],
-            Warn,
-            &[(Warn, "/a/b")],
+        let twice = [(1, "/a", ""), (1, "/a", ""), (1, "/a/b", "")];
+        check_faults(&twice[..2], Warn, &[(Warn, "/a"), (Warn, "/a")]);
+        check_faults(&twice, Warn, &[(Warn, "/a/b")]);
+    }
+
+    /// What `diagnostic_aggregator` 4.4.7 published for these components: groups
+    /// partly stale, short of items, both at once, and nested.
+    #[test]
+    fn stale_components_and_missing_items_are_each_listed_once() {
+        use DiagnosticLevel::{Error, Stale};
+        let mut entries = [
+            (3, "/Robot/Empty", "No items found, expected 2"),
+            (2, "/Robot/Short", "Expected 3, found 2"),
+            (2, "/Robot/Short/short_bad", "comp"),
+            (0, "/Robot/Short/short_ok", "comp"),
+            (2, "/Robot/Stale", "Error"),
+            (3, "/Robot/Stale/stale_motor", "comp"),
+            (0, "/Robot/Stale/stale_ok", "comp"),
+            (2, "/Robot/Sub/Both", "Expected 4, found 3"),
+            (2, "/Robot/Sub/Both/both_bad", "comp"),
+            (0, "/Robot/Sub/Both/both_ok", "comp"),
+            (3, "/Robot/Sub/Both/both_stale", "comp"),
+            (2, "/Robot/Sub/Dead", "Error"),
+            (3, "/Robot/Sub/Dead/dead_motor", "comp"),
+            (0, "/Robot/Sub/Dead/dead_ok", "comp"),
+            (2, "/Robot/Sub", "Error"),
+            (2, "/Robot", "Error"),
+        ];
+        check_faults(
+            &entries,
+            Error,
+            &[
+                (Error, "/Robot/Short"),
+                (Error, "/Robot/Short/short_bad"),
+                (Error, "/Robot/Sub/Both"),
+                (Error, "/Robot/Sub/Both/both_bad"),
+                (Stale, "/Robot/Empty"),
+                (Stale, "/Robot/Stale/stale_motor"),
+                (Stale, "/Robot/Sub/Both/both_stale"),
+                (Stale, "/Robot/Sub/Dead/dead_motor"),
+            ],
+        );
+        // One dead motor is one fault, though the groups above it are errors.
+        let dead = [entries[11], entries[12], entries[14], entries[15]];
+        check_faults(&dead, Error, &[(Stale, "/Robot/Sub/Dead/dead_motor")]);
+        // Everything in the group stale as well as an item missing.
+        entries[1] = (3, "/Robot/Short", "Expected 3, found 2");
+        entries[2].0 = 3;
+        check_faults(
+            &entries[1..3],
+            Stale,
+            &[(Stale, "/Robot/Short"), (Stale, "/Robot/Short/short_bad")],
         );
     }
 
@@ -387,7 +492,12 @@ mod tests {
     fn the_largest_robot_state_is_small() {
         // Four bytes a character; `"` and `\` double in JSON but take only two.
         let long = raw(&"🤖".repeat(1000));
-        let faults = diagnostics(u64::MAX, (0..10_000).map(|_| (3, long.as_slice())));
+        let status = Status {
+            level: 3,
+            name: &long,
+            message: &long,
+        };
+        let faults = diagnostics(u64::MAX, std::iter::repeat_n(status, 10_000));
         let joints = joints(
             u64::MAX,
             (0..10_000).map(|_| long.as_slice()),
