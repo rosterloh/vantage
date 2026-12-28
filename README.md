@@ -194,10 +194,10 @@ The robot streams a test pattern unless `VANTAGE_VIDEO_SOURCE` is set.
   listed, in no fixed order, so with several robots online you cannot choose which.
 - **`ssh-proxy` and `tunnel` take a robot id or name.** They use the LAN only if the
   coordinator cannot be reached.
-- **The robot dials the coordinator once, at startup.** If that fails, or the link drops
-  later, it keeps running for LAN clients only and does not reconnect. Restart
-  `vantage-robot` once the coordinator is back. It does not exit, so a service
-  manager's restart-on-failure does not help.
+- **The robot keeps redialling the coordinator**, every 5 s, if it cannot reach it or the
+  link drops. It treats 20 s without a word from the coordinator as a dropped link. LAN
+  clients are served meanwhile. Sessions made through the coordinator end when the link
+  drops, and the [software stop](#software-stop) keeps its state.
 
 ### Coordinator environment variables
 

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use vantage_protocol::codec;
 use vantage_protocol::signalling::{RobotInfo, RobotMsg, ServerMsg, default_ice};
 use vantage_protocol::{RobotId, SessionId};
@@ -111,22 +111,13 @@ async fn run() -> Result<()> {
             }
         });
     }
-    // Sessions whose telemetry data channel is open.
-    let mut dc_open: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
-    // Teleop disconnect failsafe: no command is acted on unless its session is live.
     // Robot-wide Stop latch, shared by the coordinator, lane and LAN paths.
     let stop = control::StopLatch::default();
     tracing::warn!(
         "software stop latched at startup: teleop is ignored until an operator sends Resume"
     );
-    let mut control = control::Control::new(stop.clone());
     let mut sampler = Sampler::new()?;
     let metrics = RobotMetrics::new();
-
-    // Shared, session-tagged event channel: every Consumer forwards its PeerEvents
-    // here so the single loop below selects over all consumers at once.
-    let (events_tx, mut events_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(SessionId, PeerEvent)>();
 
     // From here on a stop is held until ROS setup is done: dying inside it can leave
     // a half-made Fast DDS file in /dev/shm that hangs other ROS programs.
@@ -202,40 +193,81 @@ async fn run() -> Result<()> {
         }
     };
 
-    // Coordinator path (primary). If unreachable, keep running to serve LAN clients.
+    // Coordinator path (primary). LAN clients are served whether or not it is up.
     let url = format!("{coord}/ws/robot");
-    let connected = tokio::select! {
-        biased;
-        _ = shutdown.recv() => {
-            tracing::info!("shutdown signal received during startup");
-            stop_media(media).await;
-            return Ok(());
+    let mut down = false;
+    loop {
+        let dialled = tokio::select! {
+            biased;
+            _ = shutdown.recv() => break,
+            r = dial(&url, token.as_deref(), &robot_info) => r,
+        };
+        match dialled {
+            Ok(ws) => {
+                down = false;
+                tracing::info!("registered as {id}");
+                if serve(ws, &media, &stop, &mut sampler, &metrics, &mut shutdown).await {
+                    break;
+                }
+                tracing::warn!("coordinator link lost — redialling every {REDIAL:?}");
+            }
+            // Once per outage, not once per attempt.
+            Err(e) if !down => {
+                down = true;
+                tracing::warn!("coordinator unreachable ({e:#}) — redialling every {REDIAL:?}");
+            }
+            Err(e) => tracing::debug!("coordinator still unreachable ({e:#})"),
         }
-        ws = CoordinatorWs::connect_with_token(&url, token.as_deref()) => ws,
-    };
-    let ws = match connected {
-        Ok(ws) => ws,
-        Err(e) => {
-            tracing::warn!(
-                "coordinator unreachable ({e}) — serving LAN clients via mDNS/direct only"
-            );
-            shutdown.recv().await;
-            tracing::info!("shutdown signal received (LAN-only mode)");
-            stop_media(media).await;
-            return Ok(());
+        tokio::select! {
+            _ = shutdown.recv() => break,
+            _ = tokio::time::sleep(REDIAL) => {}
         }
-    };
-    let (mut tx, mut rx) = ws.split();
-    if let Err(e) = tx.send(&RobotMsg::Register(robot_info.clone())).await {
-        tracing::warn!(
-            "coordinator registration failed ({e}) — serving LAN clients via mDNS/direct only"
-        );
-        shutdown.recv().await;
-        tracing::info!("shutdown signal received (LAN-only mode)");
-        stop_media(media).await;
-        return Ok(());
     }
-    tracing::info!("registered as {id}");
+    tracing::info!("shutdown signal received");
+    stop_media(media).await;
+    Ok(())
+}
+
+/// Wait between attempts to reach the coordinator.
+const REDIAL: Duration = Duration::from_secs(5);
+
+/// Longest a dial may take, so one that is never answered is retried.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The coordinator answers the ping sent with each heartbeat (every 5 s), so this
+/// long without a frame means the link is dead even if the socket still looks open.
+const COORDINATOR_SILENCE: Duration = Duration::from_secs(20);
+
+/// Connect to the coordinator and register.
+async fn dial(url: &str, token: Option<&str>, info: &RobotInfo) -> Result<CoordinatorWs> {
+    tokio::time::timeout(DIAL_TIMEOUT, async {
+        let mut ws = CoordinatorWs::connect_with_token(url, token).await?;
+        ws.send(&RobotMsg::Register(info.clone())).await?;
+        Ok(ws)
+    })
+    .await
+    .context("no answer in time")?
+}
+
+/// Serve operators over one coordinator link until it drops, then end their
+/// sessions. Returns true if a shutdown signal ended it.
+async fn serve(
+    ws: CoordinatorWs,
+    media: &RobotMedia,
+    stop: &control::StopLatch,
+    sampler: &mut Sampler,
+    metrics: &RobotMetrics,
+    shutdown: &mut ShutdownSignal,
+) -> bool {
+    let (mut tx, mut rx) = ws.split();
+    // Sessions whose telemetry data channel is open.
+    let mut dc_open: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
+    // Teleop disconnect failsafe: no command is acted on unless its session is live.
+    let mut control = control::Control::new(stop.clone());
+    // Shared, session-tagged event channel: every Consumer forwards its PeerEvents
+    // here so the single loop below selects over all consumers at once.
+    let (events_tx, mut events_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(SessionId, PeerEvent)>();
     let mut consumers: HashMap<SessionId, Consumer> = HashMap::new();
     // Control-lane sessions (no WebRTC) that asked for telemetry.
     let mut lane_telemetry: std::collections::HashSet<SessionId> = Default::default();
@@ -246,7 +278,8 @@ async fn run() -> Result<()> {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<RobotMsg>(64);
     let pump = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if tx.send(&msg).await.is_err() {
+            let beat = matches!(msg, RobotMsg::Heartbeat);
+            if tx.send(&msg).await.is_err() || beat && tx.send_ping().await.is_err() {
                 break;
             }
         }
@@ -349,6 +382,10 @@ async fn run() -> Result<()> {
                 }
             }
             _ = heartbeat.tick() => {
+                if rx.silence() > COORDINATOR_SILENCE {
+                    tracing::warn!("coordinator silent for {:?}", rx.silence());
+                    break;
+                }
                 let _ = out_tx.try_send(RobotMsg::Heartbeat);
             }
             // Tell every operator at once instead of at the next tick.
@@ -378,7 +415,6 @@ async fn run() -> Result<()> {
                 }
             }
             _ = shutdown.recv() => {
-                tracing::info!("shutdown signal received");
                 received_shutdown = true;
                 break;
             }
@@ -391,13 +427,7 @@ async fn run() -> Result<()> {
         control.freshness.forget(&s);
         media.remove_consumer(c);
     }
-    if !received_shutdown {
-        tracing::warn!("coordinator link lost — continuing to serve LAN clients via mDNS/direct");
-        shutdown.recv().await;
-        tracing::info!("shutdown signal received (LAN-only mode)");
-    }
-    stop_media(media).await;
-    Ok(())
+    received_shutdown
 }
 
 /// Stop the media engine off the async runtime: it can wait up to 5 s, and LAN
