@@ -177,7 +177,11 @@ impl UiSink for LogSink {
         );
         for line in robot_state::lines(info) {
             let stale = if line.stale { " [stale]" } else { "" };
-            tracing::info!("robot state: {}{stale}", line.text);
+            if line.headline {
+                tracing::info!("robot state: {}{stale}", line.text);
+            } else {
+                tracing::debug!("robot state: {}{stale}", line.text);
+            }
         }
     }
     fn stop_state(&self, latched: Option<bool>) {

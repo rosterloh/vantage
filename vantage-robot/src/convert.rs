@@ -93,20 +93,22 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_FAULTS: usize = 16;
 const MAX_JOINTS: usize = 32;
 
-/// A name from a message, fit to send and show: one line, no control characters,
-/// and cut to [`MAX_NAME_CHARS`].
-fn name(raw: &[c_char]) -> String {
-    // A character takes at most 4 bytes; look at just enough to see one too many.
-    let bytes: Vec<u8> = raw
-        .iter()
-        .take((MAX_NAME_CHARS + 1) * 4)
-        .map(|&c| c as u8)
-        .collect();
-    let mut name: String = String::from_utf8_lossy(&bytes)
+/// A character takes at most 4 bytes, so this is enough to see one too many.
+const MAX_NAME_BYTES: usize = (MAX_NAME_CHARS + 1) * 4;
+
+/// Text from a message on one line, without control characters.
+fn one_line(raw: &[c_char]) -> String {
+    let bytes: Vec<u8> = raw.iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_NAME_CHARS + 1)
-        .collect();
+        .collect()
+}
+
+/// A name from a message, fit to send and show: one line, and cut to
+/// [`MAX_NAME_CHARS`].
+fn name(raw: &[c_char]) -> String {
+    let mut name = one_line(&raw[..raw.len().min(MAX_NAME_BYTES)]);
     if let Some((cut, _)) = name.char_indices().nth(MAX_NAME_CHARS) {
         name.truncate(cut);
         name.pop();
@@ -115,7 +117,56 @@ fn name(raw: &[c_char]) -> String {
     name
 }
 
+const SLASH: c_char = b'/' as c_char;
+
+/// As [`name`], but a path such as `/Arm/motor` loses its start, not the component
+/// at its end.
+fn diagnostic_name(raw: &[c_char]) -> String {
+    if raw.first() != Some(&SLASH) {
+        return name(raw);
+    }
+    // Starting inside a character garbles only the first few, which are cut below:
+    // the rest of this many bytes is still at least MAX_NAME_CHARS characters.
+    let path = one_line(&raw[raw.len().saturating_sub(MAX_NAME_BYTES)..]);
+    let chars = path.chars().count();
+    if chars <= MAX_NAME_CHARS {
+        return path;
+    }
+    let end = path.chars().skip(chars - (MAX_NAME_CHARS - 1));
+    std::iter::once('…').chain(end).collect()
+}
+
+/// For each entry, whether one below it (its name plus `/`) is at least as severe.
+/// `/diagnostics_agg` has an entry for every group too, which repeats the worst
+/// level in it.
+fn repeats_a_descendant(entries: &[(DiagnosticLevel, &[c_char])]) -> Vec<bool> {
+    // With `/` sorted before any other byte, an entry's descendants come right after
+    // it, so the next name that is severe enough is one of them if any is.
+    let key = |i: usize| entries[i].1.iter().map(|&c| (c != SLASH).then_some(c));
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
+
+    let mut repeats = vec![false; entries.len()];
+    // By level: the nearest following name at least that severe.
+    let mut next: [Option<&[c_char]>; DiagnosticLevel::Error as usize + 1] = Default::default();
+    // Entries with the same name are not below each other.
+    for same_name in order.chunk_by(|&a, &b| entries[a].1 == entries[b].1).rev() {
+        for &i in same_name {
+            let (level, name) = entries[i];
+            repeats[i] = next[level as usize]
+                .and_then(|n| n.strip_prefix(name))
+                .is_some_and(|rest| rest.first() == Some(&SLASH));
+        }
+        for &i in same_name {
+            let (level, name) = entries[i];
+            next[..=level as usize].fill(Some(name));
+        }
+    }
+    repeats
+}
+
 /// Summarise the `(level, name)` of each status in a `diagnostic_msgs/DiagnosticArray`.
+/// `worst` covers every entry; the faults leave out groups that only repeat one.
 pub fn diagnostics<'a>(
     age_ms: u64,
     statuses: impl Iterator<Item = (u8, &'a [c_char])>,
@@ -135,6 +186,8 @@ pub fn diagnostics<'a>(
             not_ok.push((level, raw));
         }
     }
+    let mut repeats = repeats_a_descendant(&not_ok).into_iter();
+    not_ok.retain(|_| repeats.next() == Some(false));
     let not_ok_total = not_ok.len() as u32;
     not_ok.sort_by_key(|&(level, _)| std::cmp::Reverse(level));
     Diagnostics {
@@ -145,7 +198,7 @@ pub fn diagnostics<'a>(
             .take(MAX_FAULTS)
             .map(|(level, raw)| DiagnosticFault {
                 level,
-                name: name(raw),
+                name: diagnostic_name(raw),
             })
             .collect(),
         not_ok_total,
@@ -234,6 +287,87 @@ mod tests {
         let many = summary(&many);
         assert_eq!((many.not_ok.len(), many.not_ok_total), (16, 1001));
         assert_eq!(many.not_ok[0], fault(DiagnosticLevel::Error, "last"));
+    }
+
+    #[test]
+    fn a_group_that_repeats_a_component_is_not_counted() {
+        use DiagnosticLevel::{Error, Stale, Warn};
+        let check = |entries: &[(u8, &str)], worst, not_ok: &[(DiagnosticLevel, &str)]| {
+            let names: Vec<_> = entries.iter().map(|(l, n)| (*l, raw(n))).collect();
+            let summary = diagnostics(7, names.iter().map(|(l, n)| (*l, n.as_slice())));
+            let listed: Vec<_> = summary
+                .not_ok
+                .iter()
+                .map(|f| (f.level, f.name.as_str()))
+                .collect();
+            assert_eq!(listed, not_ok, "{entries:?}");
+            assert_eq!(summary.not_ok_total as usize, not_ok.len(), "{entries:?}");
+            assert_eq!(summary.worst, Some(worst), "{entries:?}");
+        };
+        // One faulty component, in either order.
+        let agg = [(1, "/Arm"), (1, "/Arm/motor"), (0, "/Arm/gripper")];
+        check(&agg, Warn, &[(Warn, "/Arm/motor")]);
+        check(&[agg[1], agg[0]], Warn, &[(Warn, "/Arm/motor")]);
+        // Nested groups; the severe component is not next to its group.
+        check(
+            &[
+                (2, "/Robot"),
+                (2, "/Robot/Arm"),
+                (1, "/Robot/Arm/a"),
+                (2, "/Robot/Arm/b"),
+                (1, "/Robot/Base"),
+                (1, "/Robot/Base/wheel"),
+            ],
+            Error,
+            &[
+                (Error, "/Robot/Arm/b"),
+                (Warn, "/Robot/Arm/a"),
+                (Warn, "/Robot/Base/wheel"),
+            ],
+        );
+        // More severe than anything below it: the group is the reason, once.
+        check(
+            &[(2, "/Robot"), (2, "/Robot/Arm"), (3, "/Robot/Arm/motor")],
+            Error,
+            &[(Error, "/Robot/Arm"), (Stale, "/Robot/Arm/motor")],
+        );
+        // Whole segments only, also with a byte that sorts before `/` in between.
+        check(
+            &[(1, "/Arm"), (1, "/Arm2")],
+            Warn,
+            &[(Warn, "/Arm"), (Warn, "/Arm2")],
+        );
+        check(
+            &[(1, "/Arm"), (1, "/Arm-2"), (1, "/Arm 3"), (1, "/Arm/motor")],
+            Warn,
+            &[(Warn, "/Arm-2"), (Warn, "/Arm 3"), (Warn, "/Arm/motor")],
+        );
+        // The same name twice is two entries, unless both repeat a component.
+        check(&[(1, "/a"), (1, "/a")], Warn, &[(Warn, "/a"), (Warn, "/a")]);
+        check(
+            &[(1, "/a"), (1, "/a"), (1, "/a/b")],
+            Warn,
+            &[(Warn, "/a/b")],
+        );
+    }
+
+    #[test]
+    fn a_long_diagnostics_path_keeps_its_end() {
+        assert_eq!(diagnostic_name(&raw("/Arm/left\nmotor")), "/Arm/left motor");
+        // Every way the byte limit can fall inside a character.
+        for c in ["x", "é", "€", "🤖"] {
+            for pad in ["", "x", "xx", "xxx"] {
+                let path = format!("/{}/motor{pad}", c.repeat(100_000));
+                let end = format!("/motor{pad}");
+                let expected = format!("…{}{end}", c.repeat(63 - end.len()));
+                assert_eq!(diagnostic_name(&raw(&path)), expected);
+            }
+        }
+        let fits = format!("/{}", "🤖".repeat(63));
+        assert_eq!(diagnostic_name(&raw(&fits)), fits);
+        // Not a path: cut at the end, like any other name.
+        let flat = "x".repeat(100);
+        assert_eq!(diagnostic_name(&raw(&flat)), name(&raw(&flat)));
     }
 
     #[test]
