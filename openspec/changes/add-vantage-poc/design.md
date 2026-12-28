@@ -160,3 +160,26 @@ the `protocol` boundary stays clean from day one — shared types are the whole 
   consumers if not.
 - **Viewer fan-out** is bounded by robot uplink (robot-as-mini-SFU); a cloud SFU is
   the path if many simultaneous viewers per robot is ever a goal.
+
+## 12. As built
+
+Sections 1 to 11 are the original design. The code differs from them here:
+
+- **Camera (§2, §8):** sources are `v4l2src`, `libcamerasrc`, a ROS 2 image topic and a
+  test pattern. `nvarguscamerasrc` is not implemented. With the ROS source, another node
+  owns the camera and Vantage subscribes to it, the alternative §2 rejected.
+- **Raw branch (§3, §8):** it always runs when Vantage owns the camera, whether or not
+  anyone subscribes. `camera_info` has no calibration.
+- **Encoder (§8):** a valve stops encoding while nobody is watching. Adaptive bitrate
+  needs the `rtpgccbwe` element, and follows the viewer with the slowest link.
+- **Client (§4):** YUV to RGB conversion runs on the CPU (`videoconvert`), not in a
+  shader. The client window has no robot picker: it connects to the first robot listed.
+- **Data channels (§5):** `telemetry` and `command` are reliable, `control` is not, and
+  operators can open extra ones for SSH and port tunnels.
+- **TURN (§6, §9):** only robots get the relay. The coordinator mints one-hour
+  credentials from a shared secret, or serves a static pair.
+- **Codec (§7):** still JSON. Joint positions are in the telemetry, but only once a
+  second.
+- **Teleop (§11):** the watchdog, a software stop and a control lane through the
+  coordinator exist. No actuator does: accepted teleop is only logged.
+- **Crates (§10):** `vantage-observability` was added.

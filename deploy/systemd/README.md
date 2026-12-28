@@ -39,7 +39,9 @@ The package's `postinst` creates the `vantage` system user, seeds
 (mode `0640`, group `vantage`) if it doesn't already exist, and reminds you to
 edit it before starting the service — the unit is installed but **not**
 enabled/started automatically, since `VANTAGE_COORDINATOR_TOKEN` still needs a
-real value:
+real value. The template also sets placeholder `VANTAGE_TURN_*` values: replace them,
+or comment them out if you have no TURN server. Left as they are, robots are given a
+relay that does not work.
 
 ```bash
 sudo editor /etc/vantage/coordinator.env
@@ -47,5 +49,9 @@ sudo systemctl enable --now vantage-coordinator
 ```
 
 Upgrades reuse the existing env file and `try-restart` the service if it was
-already running; `apt remove` stops it but leaves `/etc/vantage/coordinator.env`
-in place, `apt purge` removes it.
+already running. `apt remove` and `apt purge` stop it, but both leave
+`/etc/vantage/coordinator.env` and the `vantage` user in place. The file holds secrets,
+so delete it by hand if you no longer need it.
+
+The coordinator speaks plain HTTP. For access from outside a trusted network, put a TLS
+reverse proxy in front of it and give robots and clients a `wss://` URL.

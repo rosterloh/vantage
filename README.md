@@ -9,19 +9,21 @@ and system telemetry from anywhere (same LAN or remote), with a fleet-wide view 
 how many robots are streaming and how many operators are connected. Single-language
 Rust stack so message types are shared end to end with no drift.
 
-See `openspec/` for the full specification and `docs/superpowers/plans/` for the
-implementation plan.
+See `openspec/` for the original specification; its
+[design doc](openspec/changes/add-vantage-poc/design.md#12-as-built) lists where the
+code differs. `docs/superpowers/` holds the plans and exit notes of each phase, kept as
+history and not updated.
 
 ## Workspace layout
 
 | Crate                | Kind | Responsibility |
 |----------------------|------|----------------|
-| `vantage-protocol`   | lib  | Shared `serde` types: signalling messages, telemetry (`DeviceInfo`), ICE config, and a one-place codec wrapper (JSON now, `bincode` later). |
+| `vantage-protocol`   | lib  | Shared `serde` types: signalling, telemetry (`DeviceInfo`), operator control, tunnel names, mDNS records, ICE config, and a one-place codec wrapper (JSON now, `bincode` later). |
 | `vantage-signalling` | lib  | Drives a `webrtcbin` peer and the coordinator WebSocket client; shared by robot and client. |
 | `vantage-observability` | lib | Shared logging + OpenTelemetry (logs/metrics/traces) init; OTLP export when configured, stderr otherwise. |
 | `vantage-coordinator`| bin  | Rendezvous service (axum): robot registration + heartbeat, client discovery, SDP/ICE relay, fleet stats, ICE-server provisioning. |
-| `vantage-robot`      | bin  | GStreamer pipeline, telemetry producer; streams to clients over WebRTC. |
-| `vantage-client`     | bin  | Operator console: discovers robots, connects, shows live stream + telemetry. UI in `vantage-client/ui/*.slint`. |
+| `vantage-robot`      | bin  | GStreamer pipeline, telemetry producer, tunnels and optional ROS 2 bridge; streams to clients over WebRTC. |
+| `vantage-client`     | bin  | Operator console: connects to a robot, shows live stream + telemetry, sends teleop. Also the `ssh-proxy` and `tunnel` commands. UI in `vantage-client/ui/*.slint`. |
 
 ## Prerequisites
 
@@ -35,6 +37,7 @@ Rust 1.95+ (`rustup` recommended).
 GStreamer via `pkg-config`. The `-dev` packages provide the `gstreamer-1.0`,
 `gstreamer-webrtc-1.0`, and `gstreamer-sdp-1.0` pkg-config files the Rust crates
 build against; `webrtcbin` lives in plugins-bad and ICE needs the `nice` plugin.
+GStreamer 1.22 or newer is required.
 
 **Debian / Ubuntu:**
 
@@ -43,9 +46,11 @@ sudo apt-get install -y \
   libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev \
   libgstreamer-plugins-bad1.0-dev \
-  gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-base \
   gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad \
   gstreamer1.0-plugins-ugly \
+  gstreamer1.0-libav \
   gstreamer1.0-nice \
   libnice-dev \
   libfontconfig1-dev
@@ -56,8 +61,10 @@ sudo apt-get install -y \
 >
 > `gstreamer1.0-plugins-ugly` provides `x264enc`, the H.264 encoder the
 > `vantage-signalling` tests and the `videotestsrc`/software-encode robot pipeline
-> fall back to when no hardware encoder is present. `libfontconfig1-dev` is needed
-> to build `vantage-client` (font rendering for the operator console UI).
+> fall back to when no hardware encoder is present. `gstreamer1.0-libav` provides
+> `avdec_h264`, the client's fallback when it has no hardware decoder.
+> `libfontconfig1-dev` is needed to build `vantage-client` (font rendering for the
+> operator console UI).
 
 **Raspberry Pi CSI camera (Camera Module, HQ Camera, etc.):** these run through
 `libcamera`, not the legacy V4L2 stack, so `v4l2src` won't see them. Install the
@@ -72,7 +79,7 @@ A USB webcam still works with the default `v4l2src` path
 
 If more than one CSI camera is attached, select one with `VANTAGE_LIBCAMERA_NAME`;
 unset, `libcamerasrc` uses the first camera it detects. This must be the full
-libcamera camera ID, not the sensor name shown in brackets — run
+libcamera camera ID, not the sensor name (`imx708_wide` below) — run
 `rpicam-hello --list-cameras` and use the path in parentheses, e.g.:
 
 ```
@@ -85,14 +92,26 @@ libcamera camera ID, not the sensor name shown in brackets — run
 build with `--features ros` from a sourced Lyrical env and set
 `VANTAGE_VIDEO_SOURCE=ros` and `VANTAGE_ROS_IMAGE_TOPIC` (default `image_raw`). The
 robot subscribes best-effort, depth 1, and streams the topic at its own size;
-`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `yuv422` and `yuv422_yuy2` are accepted.
-Nothing else has to give up the camera.
+`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `uyvy` (or `yuv422`) and `yuyv` (or
+`yuv422_yuy2`) are accepted. Nothing else has to give up the camera.
+
+**Publishing the camera to ROS 2:** with any other video source, a robot built with
+`ros` publishes the frames it captures, before encoding, as `rgb8` on `~/image_raw`
+(`/vantage_camera/image_raw` by default), with a matching `~/camera_info`. That
+`camera_info` holds only the size and frame id, no calibration.
 
 A robot built with `ros` does not say goodbye on ROS when it stops: other nodes can
 list its topics for about 20 s, until DDS drops it.
 
 `VANTAGE_MAX_FPS` caps the streamed frame rate for any source. Frames are dropped
 before conversion and encoding, so a lower cap saves robot CPU as well as bandwidth.
+Every source except `ros` is captured at 640x480 and at most 30 fps.
+
+**Encoding:** the robot encodes H.264 once for all viewers, and only while someone is
+watching. It uses the first encoder installed of `nvv4l2h264enc`, `nvh264enc`,
+`vah264enc`, `vaapih264enc`, `qsvh264enc`, `vtenc_h264` and `x264enc`, at 1.5 Mbit/s.
+If the `rtpgccbwe` element (from gst-plugins-rs) is installed, the bitrate follows the
+viewer with the slowest link, between 300 and 2500 kbit/s; otherwise it is fixed.
 
 Verify the install:
 
@@ -121,7 +140,8 @@ client offer ICE host candidates on every interface, including docker0, VPN and
 link-local ones. Set `VANTAGE_INTERFACES` to a comma-separated list of local IP
 addresses (e.g. `192.168.1.10,10.8.0.2`) to advertise only those. An invalid
 entry stops the robot at startup; the client warns and uses every interface.
-STUN and TURN candidates are still gathered as usual.
+STUN and TURN candidates are still gathered as usual. It does not limit where the
+robot's [direct listener](#direct-lan-path-auth) accepts connections.
 
 ## Build & test
 
@@ -161,9 +181,23 @@ RUST_LOG=info cargo run -p vantage-coordinator           # binds 0.0.0.0:8080
 # 2. Robot (registers and waits for a client)
 RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-robot
 
-# 3. Client (discovers, connects, shows telemetry)
+# 3. Client (connects, shows video and telemetry)
 RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-client
 ```
+
+The robot streams a test pattern unless `VANTAGE_VIDEO_SOURCE` is set.
+
+**How they connect:**
+
+- **The client window has no robot picker.** It dials the coordinator and the LAN (mDNS)
+  at once and keeps whichever connects first. On each path it takes the first robot
+  listed, in no fixed order, so with several robots online you cannot choose which.
+- **`ssh-proxy` and `tunnel` take a robot id or name.** They use the LAN only if the
+  coordinator cannot be reached.
+- **The robot keeps redialling the coordinator**, every 5 s, if it cannot reach it or the
+  link drops. It treats 20 s without a word from the coordinator as a dropped link. LAN
+  clients are served meanwhile. Sessions made through the coordinator end when the link
+  drops, and the [software stop](#software-stop) keeps its state.
 
 ### Coordinator environment variables
 
@@ -176,7 +210,73 @@ RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-clien
 | `VANTAGE_TURN_PASS` | _(unset)_        | Static TURN credential. |
 | `VANTAGE_COORDINATOR_TOKEN` | _(unset)_ | Shared bearer token (see [Security](#security) below). |
 
+The coordinator also reads these from a `.env` in its working directory; the process
+environment wins. See [.env.example](.env.example).
+
+### Coordinator HTTP endpoints
+
+| Route        | Returns |
+|--------------|---------|
+| `/healthz`   | `ok`. Never needs the token. |
+| `/stats`     | `{"providers_online":1,"consumers_connected":2}`: registered robots and open viewer sessions. |
+| `/ice`       | ICE servers as JSON; with `?robot=<id>` it includes the TURN relay. |
+| `/ws/robot`  | Robot signalling WebSocket. |
+| `/ws/client` | Client signalling WebSocket and [control lane](#control-lane-through-the-coordinator). |
+
+### Robot environment variables
+
+The robot and client read only their process environment, not `.env`, unless started
+through [mise](#with-mise-optional).
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VANTAGE_COORDINATOR` | `ws://localhost:8080` | Coordinator URL, `ws://` or `wss://`. |
+| `VANTAGE_COORDINATOR_TOKEN` | _(unset)_ | See [Security](#security). |
+| `VANTAGE_ROBOT_ID` | `robot-1` | **Set a unique id on every robot:** a second robot with the same id replaces the first at the coordinator. |
+| `VANTAGE_ROBOT_NAME` | `Atlas` | Display name; `ssh-proxy` and `tunnel` accept it too. |
+| `VANTAGE_VIDEO_SOURCE` | test pattern | `camera`, `libcamera` or `ros`. Any other value gives the test pattern. |
+| `VANTAGE_CAMERA_DEVICE` | `/dev/video0` | Device for `camera`. |
+| `VANTAGE_LIBCAMERA_NAME` | first camera | Camera ID for `libcamera`. |
+| `VANTAGE_MAX_FPS` | _(unset)_ | Frame rate cap, a whole number from 1. |
+| `VANTAGE_INTERFACES` | every interface | See [network interfaces](#runtime-network-interfaces). |
+| `VANTAGE_DIRECT_SECRET`, `VANTAGE_DIRECT_INSECURE` | _(unset)_ | See [Direct LAN path auth](#direct-lan-path-auth). |
+| `VANTAGE_SSH_*`, `VANTAGE_TUNNELS` | _(unset)_ | See [SSH](#ssh-over-webrtc) and [port tunnels](#port-tunnels). |
+| `VANTAGE_FORCE_RELAY` | _(unset)_ | `1` allows only TURN relay candidates, to [test the relay](docs/turn-setup.md#forcing-the-relay-path-in-an-end-to-end-test). |
+
+Only with `--features ros`:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VANTAGE_CAMERA_NODE` | `vantage_camera` | ROS node name. |
+| `VANTAGE_ROS_IMAGE_TOPIC` | `image_raw` | Topic to stream when the source is `ros`. |
+| `VANTAGE_CAMERA_FRAME_ID` | `camera_optical_frame` | Frame id on the published images. |
+| `VANTAGE_ROS_{BATTERY,DIAGNOSTICS,JOINT_STATES}_TOPIC` | _(unset)_ | See [Robot state from ROS 2](#robot-state-from-ros-2). |
+
+### Client environment variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VANTAGE_COORDINATOR` | `ws://localhost:8080` | Coordinator URL, `ws://` or `wss://`. |
+| `VANTAGE_COORDINATOR_TOKEN` | _(unset)_ | See [Security](#security). |
+| `VANTAGE_DIRECT_SECRET` | _(unset)_ | See [Direct LAN path auth](#direct-lan-path-auth). |
+| `VANTAGE_INTERFACES` | every interface | See [network interfaces](#runtime-network-interfaces). |
+| `VANTAGE_HEADLESS` | _(unset)_ | `1` runs without a window and logs video, telemetry and state. |
+| `VANTAGE_CONTROL` | _(unset)_ | Headless only: `move` or `keepalive`, sent every 100 ms. |
+| `VANTAGE_CONTROL_RESUME` | _(unset)_ | Headless only: `1` sends one `Resume` first. |
+| `VANTAGE_CONTROL_STOP_MS` | _(unset)_ | Headless only: stop sending after this long but stay connected, to test the watchdog. |
+
 ## Operator control
+
+**Vantage does not drive motors yet.** The robot checks each teleop command as described
+here, then only logs it.
+
+| Key | Sends |
+|-----|-------|
+| `W` / `S` | `Move` forward / reverse |
+| `A` / `D` | `Move` turn left / right |
+| any key released, or window focus lost | `Move` with zero speed |
+| Space | `Stop` |
+| `R` | `Resume` |
 
 Each session carries two operator→robot data channels, and the message kind picks
 the channel (`ControlMsg` in `vantage-protocol`):
@@ -189,7 +289,11 @@ the channel (`ControlMsg` in `vantage-protocol`):
   `Resume` (R) clears it. Teleop the sender sent before the stop is discarded
   even if it arrives after.
 
-The robot drops a command sent on `control` and teleop sent on `command`.
+The robot drops a command sent on `control` and teleop sent on `command`. It also drops
+teleop that arrives out of order or more than 500 ms late.
+
+The client sends a `KeepAlive` every 100 ms. After 500 ms without teleop or a keepalive,
+the robot's watchdog puts that session in a safe state; the next fresh message ends it.
 
 The client sends only keys pressed after the `command` channel opened. A `Resume` or
 movement key pressed earlier is dropped, and the client says it was not sent; a
@@ -242,7 +346,14 @@ dispatcher as the `command` channel and answers with
 Telemetry arrives as `{"type":"telemetry","robot":...,"info":{...}}` once a second
 and when the [software stop](#software-stop) changes. `info.stop_latched` is `true`
 or `false`; missing or `null` means unknown. An older coordinator drops newer
-fields, so upgrade it too. Teleop is not available on the lane, but its `stop` and `resume`
+fields, so upgrade it too. A refused or malformed message is answered with
+`{"type":"error","message":"..."}`, and `{"type":"robot_disconnected","robot":"robot-1"}`
+means the robot has gone.
+
+**Send something at least every 20 s**, such as a WebSocket ping: the coordinator closes
+a connection it hears nothing from, even one that is receiving telemetry.
+
+Teleop is not available on the lane, but its `stop` and `resume`
 apply to every operator's teleop. The lane is refused unless
 `VANTAGE_COORDINATOR_TOKEN` is set.
 
@@ -355,7 +466,8 @@ VANTAGE_TUNNELS='[
 
 `VANTAGE_SSH_*` adds an entry named `ssh` to the same list. Defining `ssh` in both
 places, a duplicate or invalid name, a target without a port, unknown fields or a
-zero cap/timeout stop the robot at startup instead of being ignored. The robot
+zero cap/timeout stop the robot at startup instead of being ignored. The exception is
+`VANTAGE_SSH_MAX_CHANNELS`: zero or an invalid number means the default. The robot
 advertises `tunnel:<name>` for each entry in `RobotInfo::capabilities`.
 
 **Operator:**
@@ -365,9 +477,10 @@ vantage-client tunnel robot-1 foxglove:8765 web:8080
 ```
 
 listens on `127.0.0.1:8765` and `127.0.0.1:8080`; each accepted TCP connection
-gets its own `tunnel:<name>` data channel to the robot. It refuses names the
-robot does not advertise, and exits when the WebRTC session ends, dropping
-every connection that rode on it. Port `0` picks a free port and prints it.
+gets its own `tunnel:<name>` data channel to the robot. Through the
+coordinator it refuses names the robot does not advertise. On the LAN path it cannot
+check, and the robot closes each connection to an unknown name instead. It exits when
+the WebRTC session ends, dropping every connection that rode on it. Port `0` picks a free port and prints it.
 
 **Security model:**
 
@@ -404,6 +517,10 @@ coordinator logs a warning at startup in this case. See
 [.env.example](.env.example) for setup, including a note on rotating TURN
 credentials that were ever served by an unauthenticated `/ice` endpoint.
 
+The coordinator serves plain HTTP and `ws://` only, so the token and the signalling are
+readable on the network. Outside a trusted network, put it behind a TLS reverse proxy
+and set `VANTAGE_COORDINATOR=wss://...` on robots and clients.
+
 ### Direct LAN path auth
 
 The mDNS LAN fast path skips the coordinator, so the robot checks callers itself.
@@ -422,6 +539,9 @@ tunnel channel can open. The robot logs the caller's address, never the secret.
 `VANTAGE_DIRECT_INSECURE=1`, the robot opens no direct listener and sends no mDNS
 advert. It logs a warning and serves only the coordinator path.
 
+The listener takes a random TCP port on every interface, advertised over mDNS, so a
+firewall on the robot must allow it.
+
 Limits:
 
 - The direct socket is plain `ws://`, so the secret crosses the LAN unencrypted
@@ -439,8 +559,9 @@ Limits:
   messages (`OUTBOUND_QUEUE_DEPTH`). A slow reader gets messages dropped with a
   warning log instead of growing coordinator memory without bound.
 - **Idle-connection reaping** — a peer socket with no inbound frame for 20s
-  (`PEER_IDLE_TIMEOUT`, well above the robot's 5s heartbeat) is treated as dead
-  and torn down, freeing its registry/session/peer entries.
+  (`PEER_IDLE_TIMEOUT`, well above the 5s robot heartbeat and client ping) is treated
+  as dead and torn down, freeing its registry/session/peer entries. A robot whose
+  heartbeats stop leaves the robot list after 15s.
 
 ## Changelog
 
@@ -460,19 +581,24 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 \
 RUST_LOG=info VANTAGE_COORDINATOR=ws://localhost:8080 cargo run -p vantage-robot
 ```
 
-Point `OTEL_EXPORTER_OTLP_ENDPOINT` at Grafana Alloy, the OpenTelemetry Collector,
-or a Grafana Cloud OTLP endpoint — from there traces land in Tempo, logs in Loki,
-and metrics in Prometheus/Mimir. Standard OTLP variables apply:
+Point `OTEL_EXPORTER_OTLP_ENDPOINT` at Grafana Alloy or the OpenTelemetry Collector —
+from there traces land in Tempo, logs in Loki, and metrics in Prometheus/Mimir. **Use
+`http://`:** the binaries are built without TLS for OTLP, so they cannot export straight
+to Grafana Cloud. With an `https://` endpoint they log an error and run without export.
+These standard OTLP variables apply:
 
 | Variable                      | Purpose |
 |-------------------------------|---------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/gRPC endpoint; **presence enables export** (e.g. `http://localhost:4317`). |
-| `OTEL_EXPORTER_OTLP_HEADERS`  | Extra headers, e.g. Grafana Cloud `Authorization=Basic%20<base64>`. |
+| `OTEL_EXPORTER_OTLP_HEADERS`  | Extra headers, e.g. `Authorization=Basic%20<base64>` for a collector that needs auth. |
+| `OTEL_RESOURCE_ATTRIBUTES`    | Extra resource attributes, e.g. `host.name=robot-1` to tell robots apart. |
 | `OTEL_SERVICE_NAME`           | Override the `service.name` (defaults to `vantage-<binary>`). |
 
-Emitted metrics: `vantage.robot.{cpu_percent,mem_used_mb,mem_total_mb,uptime_s,temperature_celsius,frames_published}`,
+Main metrics: `vantage.robot.{cpu_percent,mem_used_mb,mem_total_mb,uptime_s,temperature_celsius,frames_published}`,
 `vantage.coordinator.{robots_online,sessions_active}`,
-`vantage.client.{frames_received,telemetry_received}`.
+`vantage.client.{frames_received,telemetry_received}`. Connection timing and stream
+quality metrics are listed in
+[docs/observability](docs/observability/README.md#connection-and-stream-metrics).
 
 For a ready-to-run Grafana Cloud setup — an OpenTelemetry Collector config and an
 importable dashboard — see **[docs/observability/](docs/observability/)**.

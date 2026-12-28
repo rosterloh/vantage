@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -21,6 +23,7 @@ pub struct CoordinatorWsTx {
 }
 pub struct CoordinatorWsRx {
     stream: SplitStream<WsStream>,
+    last_frame: Instant,
 }
 
 impl CoordinatorWs {
@@ -54,7 +57,11 @@ impl CoordinatorWs {
     /// Split into independent send/receive halves for use in a select loop.
     pub fn split(self) -> (CoordinatorWsTx, CoordinatorWsRx) {
         let (sink, stream) = self.inner.split();
-        (CoordinatorWsTx { sink }, CoordinatorWsRx { stream })
+        let last_frame = Instant::now();
+        (
+            CoordinatorWsTx { sink },
+            CoordinatorWsRx { stream, last_frame },
+        )
     }
 }
 
@@ -93,8 +100,14 @@ impl CoordinatorWsTx {
 }
 
 impl CoordinatorWsRx {
+    /// Time since `recv` last saw a frame of any kind, pongs included.
+    pub fn silence(&self) -> Duration {
+        self.last_frame.elapsed()
+    }
+
     pub async fn recv<T: serde::de::DeserializeOwned>(&mut self) -> Result<Option<T>> {
         while let Some(item) = self.stream.next().await {
+            self.last_frame = Instant::now();
             if let Message::Text(t) = item? {
                 return Ok(Some(serde_json::from_str(&t)?));
             }

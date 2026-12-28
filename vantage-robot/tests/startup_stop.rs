@@ -20,10 +20,10 @@ impl Drop for Robot {
 
 impl Robot {
     fn start(coordinator: &str, env: &[(&str, &str)]) -> Self {
-        Self::start_with_stdout(coordinator, env, Stdio::null())
+        Self::start_with_stderr(coordinator, env, Stdio::inherit())
     }
 
-    fn start_with_stdout(coordinator: &str, env: &[(&str, &str)], stdout: Stdio) -> Self {
+    fn start_with_stderr(coordinator: &str, env: &[(&str, &str)], stderr: Stdio) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vantage-robot"));
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy();
@@ -36,7 +36,7 @@ impl Robot {
             .env("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")
             .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
             .envs(env.iter().copied())
-            .stdout(stdout);
+            .stderr(stderr);
         Self(cmd.spawn().unwrap())
     }
 
@@ -72,13 +72,13 @@ fn stops_while_the_coordinator_does_not_answer() {
 }
 
 /// The main loop is held in the middle of a pass: it logs a message longer than
-/// the stdout pipe holds, and nobody reads the rest until the signal has arrived.
+/// the stderr pipe holds, and nobody reads the rest until the signal has arrived.
 #[tokio::test]
 async fn a_stop_while_the_main_loop_is_busy_is_not_lost() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let env = [("RUST_LOG", "warn")];
-    let mut robot = Robot::start_with_stdout(&format!("ws://{addr}"), &env, Stdio::piped());
+    let mut robot = Robot::start_with_stderr(&format!("ws://{addr}"), &env, Stdio::piped());
     // The `/ice` fetch comes first and is not a WebSocket.
     let (mut tx, mut rx) = loop {
         let (stream, _) = listener.accept().await.unwrap();
@@ -91,18 +91,18 @@ async fn a_stop_while_the_main_loop_is_busy_is_not_lost() {
     let message = "x".repeat(1 << 20);
     tx.send(&ServerMsg::Error { message }).await.unwrap();
 
-    let mut stdout = robot.0.stdout.take().unwrap();
+    let mut stderr = robot.0.stderr.take().unwrap();
     let mut seen = Vec::new();
     while !seen.ends_with(b"xxxx") {
         let mut buf = [0; 1024];
-        let n = stdout.read(&mut buf).unwrap();
+        let n = stderr.read(&mut buf).unwrap();
         assert_ne!(n, 0, "exited early");
         seen.extend_from_slice(&buf[..n]);
     }
     robot.sigterm();
     // Lets the signal reach its listeners, if any, before the loop goes on.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+    std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
     let status = robot.wait();
     assert_eq!(status.code(), Some(0), "{status}");
 }
