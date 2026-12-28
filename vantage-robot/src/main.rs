@@ -140,6 +140,20 @@ async fn run() -> Result<()> {
             media.frame_input().is_none(),
             "VANTAGE_VIDEO_SOURCE=ros needs vantage-robot built with --features ros"
         );
+        let ignored: Vec<_> = [
+            "VANTAGE_ROS_BATTERY_TOPIC",
+            "VANTAGE_ROS_DIAGNOSTICS_TOPIC",
+            "VANTAGE_ROS_JOINT_STATES_TOPIC",
+        ]
+        .into_iter()
+        .filter(|var| std::env::var_os(var).is_some_and(|topic| !topic.is_empty()))
+        .collect();
+        if !ignored.is_empty() {
+            tracing::warn!(
+                "ignoring {}: needs vantage-robot built with --features ros",
+                ignored.join(", ")
+            );
+        }
         let media_raw = media.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {

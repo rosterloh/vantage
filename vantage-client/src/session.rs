@@ -626,11 +626,13 @@ pub mod test_sink {
     use super::*;
     use std::sync::Mutex;
 
-    /// Records what the operator is told about their input.
+    /// Records what the operator is told about their input and the telemetry.
     #[derive(Default)]
     pub struct TestSink {
         notes: Mutex<Vec<&'static str>>,
         pub open: tokio::sync::Notify,
+        /// Whether the telemetry on screen is current; `None` before the first.
+        pub telemetry_current: tokio::sync::watch::Sender<Option<bool>>,
     }
     impl TestSink {
         pub fn last_note(&self) -> &'static str {
@@ -639,7 +641,12 @@ pub mod test_sink {
     }
     impl UiSink for TestSink {
         fn frame(&self, _: VideoFrame) {}
-        fn telemetry(&self, _: &DeviceInfo) {}
+        fn telemetry(&self, _: &DeviceInfo) {
+            self.telemetry_current.send_replace(Some(true));
+        }
+        fn telemetry_lost(&self) {
+            self.telemetry_current.send_replace(Some(false));
+        }
         fn stop_state(&self, _: Option<bool>) {}
         fn status(&self, _: &str) {}
         fn input_note(&self, note: &'static str) {
@@ -699,7 +706,8 @@ mod tests {
     }
 
     /// A stand-in coordinator with one in-process robot, reached over real WebRTC on
-    /// this machine. Returns its URL and every operator message the robot receives.
+    /// this machine. It sends telemetry once and hangs up when the receiver is dropped.
+    /// Returns its URL and every operator message the robot receives.
     async fn stub_robot() -> (String, mpsc::UnboundedReceiver<ControlMsg>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -723,6 +731,7 @@ mod tests {
             let mut consumer = None;
             loop {
                 tokio::select! {
+                    _ = got_tx.closed() => return,
                     msg = rx.recv::<ClientMsg>() => match msg {
                         Ok(Some(ClientMsg::ListRobots)) => {
                             let robot = RobotInfo {
@@ -745,6 +754,10 @@ mod tests {
                     Some((_, ev)) = ev_rx.recv() => match ev {
                         PeerEvent::LocalDescription(signal) | PeerEvent::LocalIce(signal) => {
                             let _ = tx.send(&ServerMsg::Signal { from: None, signal }).await;
+                        }
+                        PeerEvent::DataChannelOpen => {
+                            let info = br#"{"cpu_percent":1.0,"mem_used_mb":2,"mem_total_mb":3,"temps":[],"uptime_s":4}"#;
+                            consumer.as_ref().unwrap().send_data(info).unwrap();
                         }
                         PeerEvent::Control(b) | PeerEvent::Command(b) => {
                             let env = codec::decode::<ControlEnvelope>(&b).unwrap();
@@ -817,6 +830,42 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(ui.last_note(), crate::input::STOP_LOST);
         assert!(keys.send(Input::now(Command::Stop)).is_err());
+    }
+
+    async fn wait_telemetry(ui: &TestSink, current: bool) {
+        let mut seen = ui.telemetry_current.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            seen.wait_for(|now| *now == Some(current)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("telemetry never became current={current}"))
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn telemetry_that_stops_is_marked_out_of_date() {
+        let (url, _robot) = stub_robot().await;
+        let (_keys, control_rx) = mpsc::unbounded_channel();
+        let ui = Arc::new(TestSink::default());
+        let session = start(url, ui.clone(), control_rx);
+        wait_telemetry(&ui, true).await;
+        wait_telemetry(&ui, false).await;
+        assert!(!session.is_finished(), "only the telemetry has stopped");
+        session.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_that_ends_marks_telemetry_out_of_date() {
+        let (url, robot) = stub_robot().await;
+        let (_keys, control_rx) = mpsc::unbounded_channel();
+        let ui = Arc::new(TestSink::default());
+        let session = start(url, ui.clone(), control_rx);
+        wait_telemetry(&ui, true).await;
+        // Well before the telemetry would expire on its own.
+        drop(robot);
+        let _ = session.await.unwrap();
+        assert_eq!(*ui.telemetry_current.borrow(), Some(false));
     }
 
     /// The headless client waits for the open, so its Resume is delivered.

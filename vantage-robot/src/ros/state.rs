@@ -64,7 +64,12 @@ pub fn subscribe(node: &Node) -> Result<RobotState> {
         });
         info.diagnostics = diagnostics.as_ref().map(|latest| {
             latest.read(|age, m| {
-                convert::diagnostics(age, m.status.iter().map(|s| (s.level, &*s.name)))
+                let status = m.status.iter().map(|s| convert::Status {
+                    level: s.level,
+                    name: &s.name,
+                    message: &s.message,
+                });
+                convert::diagnostics(age, status)
             })
         });
         info.joints = joints.as_ref().map(|latest| {

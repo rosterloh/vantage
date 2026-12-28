@@ -360,7 +360,8 @@ apply to every operator's teleop. The lane is refused unless
 ## Robot state from ROS 2
 
 A robot built with `--features ros` can add its own state to the telemetry shown
-beside the video. Each topic is off until its variable names one:
+beside the video. Each topic is off until its variable names one (a robot built
+without `ros` logs a warning and ignores them):
 
 | Variable (robot) | Topic type | Shown | Stale after |
 |------------------|------------|-------|-------------|
@@ -381,9 +382,18 @@ beside the video. Each topic is off until its variable names one:
   message is shown, so one node's OK would replace another's error. Likewise, joint
   states need a topic whose messages list every joint.
 - **Diagnostic levels** rank OK, WARN, STALE, ERROR. An unknown level counts as ERROR.
+- **A fault is listed and counted once.** An aggregator also reports every group, so
+  `/Arm` is left out when something under it, such as `/Arm/motor`, explains its
+  level: an entry at least as severe, or a STALE one if the group is only an ERROR
+  because part of it is stale. A group that is missing items it expects (`num_items`)
+  always stays, as nothing else shows that. The worst level covers every entry, so it
+  can be ERROR when the only fault listed is STALE.
 - **Names and lists from other nodes are cut**: names to 64 characters, diagnostics
   to the 16 most severe entries and joints to the first 32. The client says how many
-  are left out.
+  are left out. A diagnostics path starting with `/` keeps its end, other names their
+  start.
+- **The headless client** logs the battery, diagnostics and joints summaries at `info`
+  and the entries under them at `debug`.
 - On the [control lane](#control-lane-through-the-coordinator) the same data is in
   `info.battery`, `info.diagnostics` and `info.joints`, missing or `null` when the
   topic is not set up.

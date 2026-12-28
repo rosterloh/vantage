@@ -13,6 +13,8 @@ const JOINTS_STALE_MS: u64 = 3_000;
 #[derive(Debug, PartialEq)]
 pub struct Line {
     pub text: String,
+    /// A topic's summary, not an entry listed under one.
+    pub headline: bool,
     pub stale: bool,
 }
 
@@ -67,6 +69,7 @@ fn push_list(
             .chain((left_out > 0).then(|| format!("and {left_out} more")))
             .map(|entry| Line {
                 text: format!("    {entry}"),
+                headline: false,
                 stale,
             }),
     );
@@ -78,6 +81,7 @@ fn headline(what: &str, value: &str, age_ms: Option<u64>, stale_ms: u64) -> Line
             Some(age) => format!("{what}: {value} ({} s ago)", age / 1000),
             None => format!("{what}: nothing received yet"),
         },
+        headline: true,
         stale: age_ms.is_none_or(|age| age > stale_ms),
     }
 }
@@ -136,6 +140,7 @@ mod tests {
     fn line(text: &str, stale: bool) -> Line {
         Line {
             text: text.into(),
+            headline: !text.starts_with(' '),
             stale,
         }
     }
