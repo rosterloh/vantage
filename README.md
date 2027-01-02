@@ -277,7 +277,7 @@ configured it drives the base with live `Move`s
 |-----|-------|
 | `W` / `S` | `Move` forward / reverse |
 | `A` / `D` | `Move` turn left / right |
-| any key released, or window focus lost | `Move` with zero speed |
+| any key released, or window focus lost | `Move` with zero speed, once |
 | Space | `Stop` |
 | `R` | `Resume` |
 
@@ -295,8 +295,10 @@ the channel (`ControlMsg` in `vantage-protocol`):
 The robot drops a command sent on `control` and teleop sent on `command`. It also drops
 teleop that arrives out of order or more than 500 ms late.
 
-The client sends a `KeepAlive` every 100 ms. After 500 ms without teleop or a keepalive,
-the robot's watchdog puts that session in a safe state; the next fresh message ends it.
+Every 100 ms the client repeats the `Move` of a held movement key, or sends a
+`KeepAlive` when none is held. After 500 ms without either, the robot's watchdog puts
+that session in a safe state; the next fresh message ends it. A `KeepAlive` does not
+keep an earlier `Move` going: after 500 ms without a `Move` the robot stops driving.
 
 The client sends only keys pressed after the `command` channel opened. A `Resume` or
 movement key pressed earlier is dropped, and the client says it was not sent; a
@@ -319,8 +321,11 @@ invalid: a drive without known limits would drive unbounded.
 - The latest command is published at a fixed 20 Hz, not one message per packet.
 - One driver at a time: the first session to move takes the drive, and another
   session's `Move` is refused while it is held.
-- On `Stop`, a watchdog trip or a disconnect the robot publishes zero for one
-  second, then goes silent, so the base's own command timeout takes over.
+- `Move`'s positive `angular` turns right; it is published negated, because ROS
+  (REP 103) has positive `angular.z` turn left.
+- On `Stop`, 500 ms without a `Move` from the driver, or the end of its session
+  for any reason, the robot frees the drive and publishes zero for one second,
+  then goes silent, so the base's own command timeout takes over.
   Killing `vantage-robot` leaves the topic silent as well.
 
 Like the [software stop](#software-stop), this is not a safety device: it does

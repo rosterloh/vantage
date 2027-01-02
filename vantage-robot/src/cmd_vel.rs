@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use vantage_protocol::SessionId;
 
+use crate::control::StopLatch;
+use crate::safety::CONTROL_TIMEOUT;
+
 /// The topic to publish on. Set it to drive; leave it unset to stay silent.
 pub const TOPIC_VAR: &str = "VANTAGE_CMD_VEL_TOPIC";
 /// The maximum linear speed (m/s) scaled teleop may ask for. Required with a topic.
@@ -20,7 +23,7 @@ pub const MAX_ANGULAR_VAR: &str = "VANTAGE_CMD_VEL_MAX_ANGULAR";
 /// The latest command goes out at a fixed rate, not once per packet.
 pub const PUBLISH_PERIOD: Duration = Duration::from_millis(50);
 
-/// After the drive is released (watchdog trip, `Stop`, disconnect), zero is
+/// After the drive is released (no fresh `Move`, `Stop`, disconnect), zero is
 /// published for this long, then the topic goes silent so the base's own
 /// timeout takes over and another command source is not blocked.
 pub const ZERO_WINDOW: Duration = Duration::from_secs(1);
@@ -78,6 +81,8 @@ enum State {
         session: SessionId,
         linear: f64,
         angular: f64,
+        /// When its last `Move` arrived. Past [`CONTROL_TIMEOUT`] it is released.
+        refreshed: Instant,
     },
     /// Released: zero until the deadline, then [`State::Idle`].
     Zeroing { until: Instant },
@@ -90,6 +95,29 @@ pub enum Refusal {
     NonFinite,
     /// Another session holds the drive lease; its latest command stands.
     LeaseHeld(SessionId),
+    /// The software stop is latched.
+    Stopped,
+}
+
+impl Inner {
+    /// Publish zero for [`ZERO_WINDOW`], then go silent.
+    fn release(&mut self, now: Instant) {
+        self.state = State::Zeroing {
+            until: now + ZERO_WINDOW,
+        };
+    }
+
+    /// Apply the deadlines. Only a `Move` refreshes a command: a lost key release
+    /// must not leave keepalives holding it.
+    fn expire(&mut self, now: Instant) {
+        match self.state {
+            State::Driving { refreshed, .. } if now.duration_since(refreshed) > CONTROL_TIMEOUT => {
+                self.release(now)
+            }
+            State::Zeroing { until } if now >= until => self.state = State::Idle,
+            _ => {}
+        }
+    }
 }
 
 impl CmdVel {
@@ -124,10 +152,22 @@ impl CmdVel {
     /// The latest command of a fresh `Move`, clamped to [-1, 1] and scaled by
     /// the limits. The first session to move takes the drive lease; while it
     /// holds, moves from anyone else are refused. A move during the zero window
-    /// cancels it: a live driver supersedes the stop.
-    pub fn on_move(&self, session: &SessionId, linear: f32, angular: f32) -> Result<(), Refusal> {
+    /// cancels it: a live driver supersedes the release. `stop` is read under the
+    /// lock [`CmdVel::on_stop`] latches it under, so no move can slip past a stop.
+    pub fn on_move(
+        &self,
+        session: &SessionId,
+        linear: f32,
+        angular: f32,
+        stop: &StopLatch,
+    ) -> Result<(), Refusal> {
         let (linear, angular) = scale(linear, angular, &self.limits).ok_or(Refusal::NonFinite)?;
         let mut inner = self.inner.lock().unwrap();
+        if stop.is_latched() {
+            return Err(Refusal::Stopped);
+        }
+        let now = Instant::now();
+        inner.expire(now);
         let held = match &inner.state {
             State::Driving { session, .. } => Some(session.clone()),
             _ => None,
@@ -141,19 +181,19 @@ impl CmdVel {
             session: session.clone(),
             linear,
             angular,
+            refreshed: now,
         };
         Ok(())
     }
 
-    /// A `Stop` latched: if driving, publish zero for [`ZERO_WINDOW`], then go
+    /// Latch `stop` and, if driving, publish zero for [`ZERO_WINDOW`], then go
     /// silent. If nothing was published, stay silent — another command source
     /// is not blocked by a stop this robot never drove.
-    pub fn on_stop(&self) {
+    pub fn on_stop(&self, stop: &StopLatch) {
         let mut inner = self.inner.lock().unwrap();
+        stop.set(true);
         if matches!(inner.state, State::Driving { .. }) {
-            inner.state = State::Zeroing {
-                until: Instant::now() + ZERO_WINDOW,
-            };
+            inner.release(Instant::now());
         }
     }
 
@@ -164,21 +204,19 @@ impl CmdVel {
         let driving =
             matches!(&inner.state, State::Driving { session: held, .. } if held == session);
         if driving {
-            inner.state = State::Zeroing {
-                until: Instant::now() + ZERO_WINDOW,
-            };
+            inner.release(Instant::now());
         }
     }
 
     /// What the publisher sends now: the latest command while driving, zero
     /// through the window, `None` (silent) once it has passed.
     pub fn sample(&self) -> Option<(f64, f64)> {
+        self.sample_at(Instant::now())
+    }
+
+    pub(crate) fn sample_at(&self, now: Instant) -> Option<(f64, f64)> {
         let mut inner = self.inner.lock().unwrap();
-        if let State::Zeroing { until } = inner.state
-            && Instant::now() >= until
-        {
-            inner.state = State::Idle;
-        }
+        inner.expire(now);
         match &inner.state {
             State::Driving {
                 linear, angular, ..
@@ -220,6 +258,13 @@ mod tests {
         move |k| vars.get(k).map(|v| v.to_string())
     }
 
+    /// A latch that lets teleop act.
+    fn resumed() -> StopLatch {
+        let latch = StopLatch::default();
+        latch.set(false);
+        latch
+    }
+
     #[test]
     fn scales_by_the_limits_and_clamps_to_range() {
         assert_eq!(scale(1.0, -1.0, &LIMITS), Some((0.6, -0.3)));
@@ -230,12 +275,13 @@ mod tests {
 
     #[test]
     fn non_finite_moves_are_never_published() {
+        let go = resumed();
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(scale(bad, 0.0, &LIMITS), None);
             assert_eq!(scale(0.0, bad, &LIMITS), None);
             let cv = CmdVel::new("/cmd", LIMITS);
             let a = SessionId("a".into());
-            assert_eq!(cv.on_move(&a, bad, 0.0), Err(Refusal::NonFinite));
+            assert_eq!(cv.on_move(&a, bad, 0.0, &go), Err(Refusal::NonFinite));
             assert!(cv.sample().is_none());
         }
     }
@@ -262,43 +308,59 @@ mod tests {
 
     #[test]
     fn a_second_driver_is_refused_while_the_first_holds_the_lease() {
+        let go = resumed();
         let cv = CmdVel::new("/cmd", LIMITS);
         let a = SessionId("a".into());
         let b = SessionId("b".into());
-        assert!(cv.on_move(&a, 0.5, 0.0).is_ok());
+        assert!(cv.on_move(&a, 0.5, 0.0, &go).is_ok());
         assert_eq!(cv.sample(), Some((0.3, 0.0)));
         // The second driver's move is refused; the first one's command stands.
         assert_eq!(
-            cv.on_move(&b, -1.0, 1.0),
+            cv.on_move(&b, -1.0, 1.0, &go),
             Err(Refusal::LeaseHeld(a.clone()))
         );
         assert_eq!(cv.sample(), Some((0.3, 0.0)));
         // The leasing driver can still update its own command.
-        assert!(cv.on_move(&a, 0.0, 0.25).is_ok());
+        assert!(cv.on_move(&a, 0.0, 0.25, &go).is_ok());
         assert_eq!(cv.sample(), Some((0.0, 0.075)));
         // When the driver is gone the lease is free: zero for the window, then
         // the next mover takes over.
         cv.on_session_lost(&a);
         assert_eq!(cv.sample(), Some((0.0, 0.0)));
-        assert!(cv.on_move(&b, 1.0, 0.0).is_ok());
+        assert!(cv.on_move(&b, 1.0, 0.0, &go).is_ok());
         assert_eq!(cv.sample(), Some((0.6, 0.0)));
     }
 
     #[test]
     fn a_stop_zeroes_only_a_live_drive() {
+        let go = resumed();
         let cv = CmdVel::new("/cmd", LIMITS);
         // Nothing was published: a stop keeps the topic silent.
-        cv.on_stop();
+        cv.on_stop(&go);
         assert!(cv.sample().is_none());
+        go.set(false);
 
         let a = SessionId("a".into());
-        assert!(cv.on_move(&a, 1.0, 0.0).is_ok());
-        cv.on_stop();
+        assert!(cv.on_move(&a, 1.0, 0.0, &go).is_ok());
+        cv.on_stop(&go);
         assert_eq!(cv.sample(), Some((0.0, 0.0)));
+        go.set(false);
         // A lost session only zeroes if it was the one driving.
         let cv = CmdVel::new("/cmd", LIMITS);
-        assert!(cv.on_move(&a, 1.0, 0.0).is_ok());
+        assert!(cv.on_move(&a, 1.0, 0.0, &go).is_ok());
         cv.on_session_lost(&SessionId("other".into()));
         assert_eq!(cv.sample(), Some((0.6, 0.0)));
+    }
+
+    #[test]
+    fn an_unrefreshed_move_is_zeroed_then_silent_and_frees_the_lease() {
+        let go = resumed();
+        let cv = CmdVel::new("/cmd", LIMITS);
+        let (a, b) = (SessionId("a".into()), SessionId("b".into()));
+        assert!(cv.on_move(&a, 1.0, 0.0, &go).is_ok());
+        let expired = Instant::now() + CONTROL_TIMEOUT + Duration::from_millis(1);
+        assert_eq!(cv.sample_at(expired), Some((0.0, 0.0)));
+        assert_eq!(cv.sample_at(expired + ZERO_WINDOW), None);
+        assert!(cv.on_move(&b, 1.0, 0.0, &go).is_ok());
     }
 }

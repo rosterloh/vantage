@@ -24,6 +24,8 @@ const HELD: &str = "NOT sent: key held since before the command channel opened, 
 pub struct Input {
     msg: ControlMsg,
     at: Instant,
+    /// Sent by the timer for a held key, not by a key event.
+    repeat: bool,
 }
 
 impl Input {
@@ -31,6 +33,15 @@ impl Input {
         Self {
             msg: msg.into(),
             at: Instant::now(),
+            repeat: false,
+        }
+    }
+
+    /// The timer's beat: a `Move` still held, or a `KeepAlive`.
+    pub fn repeat(teleop: Teleop) -> Self {
+        Self {
+            repeat: true,
+            ..Self::now(teleop)
         }
     }
 }
@@ -91,7 +102,11 @@ impl Gate {
             ControlMsg::Command(Command::Stop) => "",
             ControlMsg::Command(Command::Resume) if !early => "",
             ControlMsg::Teleop(_) if !early && !self.held => "",
-            ControlMsg::Teleop(_) if !early => HELD,
+            ControlMsg::Teleop(_) if !early => {
+                self.tell(HELD);
+                // The held move replaced the timer's keepalive.
+                return input.repeat.then_some(Teleop::KeepAlive.into());
+            }
             msg => {
                 self.held |= matches!(msg, ControlMsg::Teleop(_));
                 if self.stop_pending {
@@ -207,6 +222,20 @@ mod tests {
         assert!(g.admit(Input::now(Command::Stop)).is_some());
         assert!(g.admit(Input::now(RELEASE)).is_some());
         assert_eq!(g.admit(Input::now(FORWARD)), Some(FORWARD.into()));
+    }
+
+    #[test]
+    fn repeats_of_a_key_held_across_the_open_only_keep_the_session_alive() {
+        let (mut g, ui) = gate();
+        assert_eq!(g.admit(Input::now(FORWARD)), None);
+        assert_eq!(g.admit(Input::repeat(FORWARD)), None);
+        g.open(Instant::now());
+        let keepalive = Some(Teleop::KeepAlive.into());
+        assert_eq!(g.admit(Input::repeat(FORWARD)), keepalive);
+        assert_eq!(ui.last_note(), HELD);
+        assert!(g.admit(Input::now(RELEASE)).is_some());
+        assert_eq!(g.admit(Input::now(FORWARD)), Some(FORWARD.into()));
+        assert_eq!(g.admit(Input::repeat(FORWARD)), Some(FORWARD.into()));
     }
 
     #[test]

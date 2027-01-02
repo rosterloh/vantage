@@ -29,21 +29,59 @@ fn key_to_move(text: &str) -> Option<(ControlMsg, &'static str)> {
     Some((Teleop::Move { linear, angular }.into(), label))
 }
 
-/// Wire keyboard teleop input and a 100 ms keepalive onto the control channel.
-/// A key press sends a directional Move; release sends a neutral stop; the
-/// keepalive beat keeps the robot watchdog armed during an idle hold.
+/// Which keys are down, as far as sending is concerned.
+#[derive(Default)]
+struct Keys {
+    /// The move of the last movement key pressed, until any key is released.
+    held: Option<Teleop>,
+    /// Key auto-repeat must not queue a command per repeat on the reliable channel.
+    command_held: bool,
+}
+
+impl Keys {
+    /// What to send for a key press, with its on-screen label.
+    fn press(&mut self, text: &str) -> Option<(ControlMsg, &'static str)> {
+        let (msg, label) = key_to_move(text)?;
+        match msg {
+            ControlMsg::Teleop(teleop) => self.held = Some(teleop),
+            ControlMsg::Command(_) => {
+                self.held = None;
+                if std::mem::replace(&mut self.command_held, true) {
+                    return None;
+                }
+            }
+        }
+        Some((msg, label))
+    }
+
+    /// Any key released, or the focus lost: stop.
+    fn release(&mut self) -> Teleop {
+        *self = Self::default();
+        Teleop::Move {
+            linear: 0.0,
+            angular: 0.0,
+        }
+    }
+
+    /// What the timer sends: the robot drops a move that is not repeated, and trips
+    /// its watchdog on silence.
+    fn beat(&self) -> Teleop {
+        self.held.unwrap_or(Teleop::KeepAlive)
+    }
+}
+
+/// Wire keyboard teleop input onto the control channel. A key press sends a
+/// directional Move and release a neutral one; every 100 ms the held Move is
+/// repeated, or a keepalive keeps the robot watchdog armed while idle.
 pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Input>) {
-    // Key auto-repeat must not queue a command per repeat on the reliable channel.
-    let stop_held = std::rc::Rc::new(std::cell::Cell::new(false));
+    let keys = std::rc::Rc::new(std::cell::RefCell::new(Keys::default()));
     {
         let tx = control_tx.clone();
         let weak = ui.as_weak();
-        let stop_held = stop_held.clone();
+        let keys = keys.clone();
         ui.on_key_pressed_text(move |text| {
-            if let Some((msg, label)) = key_to_move(&text) {
-                if matches!(msg, ControlMsg::Command(_)) && stop_held.replace(true) {
-                    return;
-                }
+            let pressed = keys.borrow_mut().press(&text);
+            if let Some((msg, label)) = pressed {
                 let sent = tx.send(Input::now(msg)).is_ok();
                 if let Some(ui) = weak.upgrade() {
                     if sent {
@@ -60,25 +98,22 @@ pub fn wire_control_input(ui: &AppWindow, control_tx: mpsc::UnboundedSender<Inpu
     {
         let tx = control_tx.clone();
         let weak = ui.as_weak();
+        let keys = keys.clone();
         ui.on_key_released_text(move |_| {
-            stop_held.set(false);
-            let _ = tx.send(Input::now(Teleop::Move {
-                linear: 0.0,
-                angular: 0.0,
-            }));
+            let neutral = keys.borrow_mut().release();
+            let _ = tx.send(Input::now(neutral));
             if let Some(ui) = weak.upgrade() {
                 ui.set_drive_text("idle".into());
             }
         });
     }
-    // Keepalive so an idle hold does not trip the watchdog. The timer lives on the
-    // UI thread for the app's lifetime.
+    // The timer lives on the UI thread for the app's lifetime.
     let timer = Box::leak(Box::new(slint::Timer::default()));
     timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(100),
         move || {
-            let _ = control_tx.send(Input::now(Teleop::KeepAlive));
+            let _ = control_tx.send(Input::repeat(keys.borrow().beat()));
         },
     );
 }
@@ -169,6 +204,34 @@ mod tests {
             ControlMsg::Command(Command::Stop)
         );
         assert!(key_to_move("x").is_none());
+    }
+
+    #[test]
+    fn a_held_move_repeats_until_released() {
+        let mut keys = Keys::default();
+        assert_eq!(keys.beat(), Teleop::KeepAlive);
+        // Left is negative on the wire; the robot flips it for ROS.
+        let left = Teleop::Move {
+            linear: 0.0,
+            angular: -1.0,
+        };
+        assert_eq!(keys.press("a").unwrap().0, left.into());
+        assert_eq!((keys.beat(), keys.beat()), (left, left));
+        let neutral = Teleop::Move {
+            linear: 0.0,
+            angular: 0.0,
+        };
+        assert_eq!(keys.release(), neutral);
+        assert_eq!(keys.beat(), Teleop::KeepAlive);
+    }
+
+    #[test]
+    fn a_command_ends_a_held_move_and_is_sent_once() {
+        let mut keys = Keys::default();
+        keys.press("w");
+        assert!(keys.press(" ").is_some());
+        assert!(keys.press(" ").is_none());
+        assert_eq!(keys.beat(), Teleop::KeepAlive);
     }
 
     #[test]
