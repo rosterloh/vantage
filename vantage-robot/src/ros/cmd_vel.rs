@@ -30,8 +30,7 @@ pub fn start(node: &Node, cmd_vel: Arc<CmdVel>) -> Result<()> {
                     let (sec, nanosec) = secs_nanos(SystemTime::now());
                     msg.header.stamp.sec = sec;
                     msg.header.stamp.nanosec = nanosec;
-                    msg.twist.linear.x = linear;
-                    msg.twist.angular.z = angular;
+                    set_twist(&mut msg, linear, angular);
                     match publisher.publish(&msg) {
                         Ok(()) => {
                             if !publishing {
@@ -54,4 +53,25 @@ pub fn start(node: &Node, cmd_vel: Arc<CmdVel>) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// Teleop's positive `angular` turns right; ROS (REP 103) has positive z turn left.
+fn set_twist(msg: &mut TwistStamped, linear: f64, angular: f64) {
+    msg.twist.linear.x = linear;
+    msg.twist.angular.z = -angular;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turning_left_is_positive_angular_z() {
+        let mut msg = TwistStamped::default();
+        // The client's left key is `Move { linear: 0, angular: -1 }`.
+        set_twist(&mut msg, 0.0, -0.3);
+        assert_eq!(msg.twist.angular.z, 0.3);
+        set_twist(&mut msg, 0.6, 0.3);
+        assert_eq!((msg.twist.linear.x, msg.twist.angular.z), (0.6, -0.3));
+    }
 }
