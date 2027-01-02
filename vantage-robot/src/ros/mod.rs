@@ -7,6 +7,7 @@
 //! destructors under them, and stopping them first can deadlock or crash inside
 //! Fast DDS 3.6.2. So the ROS handles are leaked and the process ends in [`exit`].
 
+mod cmd_vel;
 mod state;
 
 use std::io::Write;
@@ -54,7 +55,11 @@ pub fn exit(result: std::thread::Result<Result<()>>) -> ! {
 /// Create the node, wire it to `media` and spin it on its own thread so the
 /// tokio runtime is never blocked. It runs until [`exit`]. Returns the robot state
 /// to add to telemetry.
-pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<RobotState> {
+pub fn start(
+    media: &Arc<RobotMedia>,
+    metrics: &RobotMetrics,
+    cmd_vel: Option<Arc<crate::cmd_vel::CmdVel>>,
+) -> Result<RobotState> {
     let executor = Context::default_from_env()?.create_basic_executor();
     let name = std::env::var("VANTAGE_CAMERA_NODE").unwrap_or_else(|_| "vantage_camera".into());
     // Leaked, which keeps the ROS context alive even if a step below fails.
@@ -64,6 +69,9 @@ pub fn start(media: &Arc<RobotMedia>, metrics: &RobotMetrics) -> Result<RobotSta
         None => publish(&node, media.clone(), metrics.clone())?,
     }
     let state = state::subscribe(&node)?;
+    if let Some(cmd_vel) = cmd_vel {
+        cmd_vel::start(&node, cmd_vel)?;
+    }
     std::thread::Builder::new()
         .name("ros-spin".into())
         .spawn(move || spin(executor))?;
@@ -203,7 +211,7 @@ impl Publishers {
 }
 
 /// Wall-clock time as a ROS stamp (sec, nanosec).
-fn secs_nanos(t: std::time::SystemTime) -> (i32, u32) {
+pub(crate) fn secs_nanos(t: std::time::SystemTime) -> (i32, u32) {
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     (d.as_secs().min(i32::MAX as u64) as i32, d.subsec_nanos())
 }
@@ -261,7 +269,7 @@ mod tests {
     #[tokio::main(worker_threads = 2)]
     async fn check_published_image() {
         let media = Arc::new(RobotMedia::new(&[]).unwrap());
-        start(&media, &RobotMetrics::new()).unwrap();
+        start(&media, &RobotMetrics::new(), None).unwrap();
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let _consumer = media.add_consumer(SessionId("live".into()), tx).unwrap();
 

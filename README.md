@@ -251,6 +251,8 @@ Only with `--features ros`:
 | `VANTAGE_ROS_IMAGE_TOPIC` | `image_raw` | Topic to stream when the source is `ros`. |
 | `VANTAGE_CAMERA_FRAME_ID` | `camera_optical_frame` | Frame id on the published images. |
 | `VANTAGE_ROS_{BATTERY,DIAGNOSTICS,JOINT_STATES}_TOPIC` | _(unset)_ | See [Robot state from ROS 2](#robot-state-from-ros-2). |
+| `VANTAGE_CMD_VEL_TOPIC` | _(unset)_ | Drive the base from teleop; see [Driving the base](#driving-the-base-cmd-vel). |
+| `VANTAGE_CMD_VEL_MAX_LINEAR`, `VANTAGE_CMD_VEL_MAX_ANGULAR` | — | Required with a topic: the base's maximum speed (m/s) and turn rate (rad/s). |
 
 ### Client environment variables
 
@@ -267,8 +269,9 @@ Only with `--features ros`:
 
 ## Operator control
 
-**Vantage does not drive motors yet.** The robot checks each teleop command as described
-here, then only logs it.
+The robot checks each teleop command as described here. With a `cmd_vel` topic
+configured it drives the base with live `Move`s
+([Driving the base](#driving-the-base-cmd-vel)); otherwise it only logs them.
 
 | Key | Sends |
 |-----|-------|
@@ -301,6 +304,29 @@ movement key still held when the channel opens does nothing until it is released
 and pressed again. An early `Stop` is the exception: it is sent as soon as the
 channel opens. If the connection fails or ends first, the client says the `Stop`
 was not sent.
+
+### Driving the base (cmd_vel)
+
+With `--features ros` and `VANTAGE_CMD_VEL_TOPIC` set, `vantage-robot` drives a
+wheeled base that takes plain `geometry_msgs/TwistStamped`. It is off unless a
+topic is configured, and refuses to start if a topic is set but
+`VANTAGE_CMD_VEL_MAX_LINEAR` / `VANTAGE_CMD_VEL_MAX_ANGULAR` are missing or
+invalid: a drive without known limits would drive unbounded.
+
+- Each `Move` carries -1..1: it is clamped to that range and scaled by the
+  limits, so `Move{1, 0}` under a 0.6 m/s limit publishes 0.6 m/s. Non-finite
+  values are refused, never published.
+- The latest command is published at a fixed 20 Hz, not one message per packet.
+- One driver at a time: the first session to move takes the drive, and another
+  session's `Move` is refused while it is held.
+- On `Stop`, a watchdog trip or a disconnect the robot publishes zero for one
+  second, then goes silent, so the base's own command timeout takes over.
+  Killing `vantage-robot` leaves the topic silent as well.
+
+Like the [software stop](#software-stop), this is not a safety device: it does
+nothing if the robot, the network or the computer is down, and the base still
+needs its own command timeout and a hardware e-stop. If the base has a velocity
+mux input, point the topic at that instead of straight to the base.
 
 ### Software stop
 

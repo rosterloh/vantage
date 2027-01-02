@@ -64,6 +64,7 @@ pub async fn serve_direct(
     stop: crate::control::StopLatch,
     auth: DirectAuth,
     robot_state: Option<RobotState>,
+    cmd_vel: Option<Arc<crate::cmd_vel::CmdVel>>,
 ) -> Result<u16> {
     let listener = TcpListener::bind("0.0.0.0:0")
         .await
@@ -77,6 +78,7 @@ pub async fn serve_direct(
                 Ok((stream, addr)) => {
                     let (media, stop, auth) = (media.clone(), stop.clone(), auth.clone());
                     let robot_state = robot_state.clone();
+                    let cmd_vel = cmd_vel.clone();
                     tokio::spawn(async move {
                         tracing::info!("direct client connecting from {addr}");
                         // Authenticate before a consumer (and its data channels) exists.
@@ -97,7 +99,9 @@ pub async fn serve_direct(
                                 return;
                             }
                         };
-                        if let Err(e) = handle_direct_client(media, stop, ws, robot_state).await {
+                        if let Err(e) =
+                            handle_direct_client(media, stop, ws, robot_state, cmd_vel).await
+                        {
                             tracing::warn!("direct client {addr} ended: {e}");
                         }
                     });
@@ -152,6 +156,7 @@ async fn handle_direct_client(
     stop: crate::control::StopLatch,
     ws: PeerWs,
     robot_state: Option<RobotState>,
+    cmd_vel: Option<Arc<crate::cmd_vel::CmdVel>>,
 ) -> Result<()> {
     let (mut tx, mut rx) = ws.split();
 
@@ -175,7 +180,7 @@ async fn handle_direct_client(
 
     // Creating the consumer builds the offer and both data channels immediately.
     let consumer = media.add_consumer(session.clone(), events_tx)?;
-    let mut control = crate::control::Control::new(stop.clone());
+    let mut control = crate::control::Control::new(stop.clone(), cmd_vel);
     control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
     let mut sampler = Sampler::new()?;
@@ -216,6 +221,11 @@ async fn handle_direct_client(
             _ = watchdog_tick.tick() => {
                 for (s, reason) in control.watchdog.tick(Instant::now()) {
                     tracing::warn!("safe-state entered: {s} ({reason})");
+                    // If this session was driving, cmd_vel zeroes for its window
+                    // and then goes silent; teleop from it is no longer acted on.
+                    if let Some(cv) = &control.cmd_vel {
+                        cv.on_session_lost(&s);
+                    }
                 }
             }
             // Tell the operator at once instead of at the next tick.
@@ -232,6 +242,9 @@ async fn handle_direct_client(
 
     pump.abort();
     control.watchdog.disarm(&session);
+    if let Some(cv) = &control.cmd_vel {
+        cv.on_session_lost(&session);
+    }
     media.remove_consumer(consumer);
     tracing::warn!("safe-state entered: {session} (disconnect)");
     Ok(())
@@ -297,7 +310,7 @@ mod tests {
     async fn direct_path_needs_the_secret_before_it_offers() {
         let media = Arc::new(RobotMedia::new(&default_ice()).expect("robot media builds"));
         let secret = DirectAuth::Secret("s3cret".into());
-        let port = serve_direct(media.clone(), Default::default(), secret, None)
+        let port = serve_direct(media.clone(), Default::default(), secret, None, None)
             .await
             .unwrap();
         let url = format!("ws://127.0.0.1:{port}");
@@ -321,9 +334,15 @@ mod tests {
     #[tokio::test]
     async fn insecure_direct_path_offers_without_a_secret() {
         let media = Arc::new(RobotMedia::new(&default_ice()).expect("robot media builds"));
-        let port = serve_direct(media.clone(), Default::default(), DirectAuth::Open, None)
-            .await
-            .unwrap();
+        let port = serve_direct(
+            media.clone(),
+            Default::default(),
+            DirectAuth::Open,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let url = format!("ws://127.0.0.1:{port}");
         assert!(matches!(
             first_signal(&url, None).await,
