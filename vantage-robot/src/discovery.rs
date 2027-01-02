@@ -18,7 +18,7 @@ use vantage_protocol::SessionId;
 use vantage_protocol::discovery::{MDNS_SERVICE_TYPE, advert_txt};
 use vantage_protocol::signalling::{ClientMsg, RobotInfo, ServerMsg};
 use vantage_signalling::peer::PeerEvent;
-use vantage_signalling::robot_media::RobotMedia;
+use vantage_signalling::robot_media::{Consumer, RobotMedia};
 use vantage_signalling::ws::{PeerWs, Unauthorized};
 
 use crate::telemetry::{RobotState, Sampler};
@@ -99,8 +99,13 @@ pub async fn serve_direct(
                                 return;
                             }
                         };
+                        // Unique per direct peer, so concurrent clients never collide.
+                        static NEXT: AtomicU64 = AtomicU64::new(0);
+                        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                        let session = SessionId(format!("direct-{n}"));
                         if let Err(e) =
-                            handle_direct_client(media, stop, ws, robot_state, cmd_vel).await
+                            handle_direct_client(media, stop, ws, session, robot_state, cmd_vel)
+                                .await
                         {
                             tracing::warn!("direct client {addr} ended: {e}");
                         }
@@ -148,6 +153,29 @@ pub fn advertise(info: &RobotInfo, port: u16, addrs: &[IpAddr]) -> Result<Servic
     Ok(daemon)
 }
 
+/// Ends a direct session however its task ends: return, error, panic or abort.
+struct Cleanup {
+    media: Arc<RobotMedia>,
+    session: SessionId,
+    cmd_vel: Option<Arc<crate::cmd_vel::CmdVel>>,
+    pump: tokio::task::JoinHandle<()>,
+    /// `Some` until dropped.
+    consumer: Option<Consumer>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(cv) = &self.cmd_vel {
+            cv.on_session_lost(&self.session);
+        }
+        self.pump.abort();
+        if let Some(consumer) = self.consumer.take() {
+            self.media.remove_consumer(consumer);
+        }
+        tracing::warn!("safe-state entered: {} (disconnect)", self.session);
+    }
+}
+
 /// Drive one directly-connected client: create a consumer off the shared engine,
 /// offer immediately (robot is offerer), relay signalling, and enforce the teleop
 /// watchdog. Mirrors the coordinator path but scoped to a single peer.
@@ -155,14 +183,12 @@ async fn handle_direct_client(
     media: Arc<RobotMedia>,
     stop: crate::control::StopLatch,
     ws: PeerWs,
+    session: SessionId,
     robot_state: Option<RobotState>,
     cmd_vel: Option<Arc<crate::cmd_vel::CmdVel>>,
 ) -> Result<()> {
     let (mut tx, mut rx) = ws.split();
 
-    // Unique session id per direct peer (a counter, so concurrent clients never collide).
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let session = SessionId(format!("direct-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     let (events_tx, mut events_rx) =
         tokio::sync::mpsc::unbounded_channel::<(SessionId, PeerEvent)>();
 
@@ -179,7 +205,14 @@ async fn handle_direct_client(
     });
 
     // Creating the consumer builds the offer and both data channels immediately.
-    let consumer = media.add_consumer(session.clone(), events_tx)?;
+    let cleanup = Cleanup {
+        consumer: Some(media.add_consumer(session.clone(), events_tx)?),
+        media,
+        session: session.clone(),
+        cmd_vel: cmd_vel.clone(),
+        pump,
+    };
+    let consumer = cleanup.consumer.as_ref().expect("taken only on drop");
     let mut control = crate::control::Control::new(stop.clone(), cmd_vel);
     control.watchdog.arm(session.clone(), Instant::now());
     let mut dc_open = false;
@@ -234,19 +267,12 @@ async fn handle_direct_client(
                 if dc_open {
                     let bytes = vantage_protocol::codec::encode(&sampler.sample(stop.is_latched()))?;
                     consumer.send_data(&bytes)?;
-                    metrics.record_stream(&consumer, "lan");
+                    metrics.record_stream(consumer, "lan");
                 }
             }
         }
     }
 
-    pump.abort();
-    control.watchdog.disarm(&session);
-    if let Some(cv) = &control.cmd_vel {
-        cv.on_session_lost(&session);
-    }
-    media.remove_consumer(consumer);
-    tracing::warn!("safe-state entered: {session} (disconnect)");
     Ok(())
 }
 
@@ -349,5 +375,66 @@ mod tests {
             Signal::Offer { .. }
         ));
         media.shutdown();
+    }
+
+    /// A direct session that is driving, its client's socket, and the time it moved.
+    async fn driving_session() -> (
+        tokio::task::JoinHandle<Result<()>>,
+        CoordinatorWs,
+        Arc<crate::cmd_vel::CmdVel>,
+        Instant,
+    ) {
+        let limits = crate::cmd_vel::Limits {
+            max_linear: 0.6,
+            max_angular: 0.3,
+        };
+        let cv = crate::cmd_vel::CmdVel::new("/cmd", limits);
+        let stop = crate::control::StopLatch::default();
+        stop.set(false);
+        let media = Arc::new(RobotMedia::new(&[]).expect("robot media builds"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let accept = async { PeerWs::accept(listener.accept().await.unwrap().0).await };
+        let (client, server) = tokio::join!(CoordinatorWs::connect(&url), accept);
+        let s = SessionId("direct-test".into());
+        let task = tokio::spawn(handle_direct_client(
+            media,
+            stop.clone(),
+            server.unwrap(),
+            s.clone(),
+            None,
+            Some(cv.clone()),
+        ));
+        let mut client = client.unwrap();
+        // The offer shows the session is running.
+        let offer = client.recv::<ServerMsg>().await.unwrap();
+        assert!(matches!(offer, Some(ServerMsg::Signal { .. })));
+        cv.on_move(&s, 1.0, 0.0, &stop).unwrap();
+        let moved = Instant::now();
+        assert_eq!(cv.sample_at(moved), Some((0.6, 0.0)));
+        (task, client, cv, moved)
+    }
+
+    // Both sample at the time of the move, when it cannot have expired: only the
+    // session's own cleanup can have released the drive.
+    #[tokio::test]
+    async fn a_session_ending_in_an_error_releases_the_drive() {
+        let (task, mut client, cv, moved) = driving_session().await;
+        // GStreamer accepts nearly any text as SDP, but not none at all.
+        let signal = Signal::Answer { sdp: String::new() };
+        client.send(&ClientMsg::Signal { signal }).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the bad SDP ends the session");
+        assert!(ended.unwrap().is_err());
+        assert_eq!(cv.sample_at(moved), Some((0.0, 0.0)));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_session_releases_the_drive() {
+        let (task, _client, cv, moved) = driving_session().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(cv.sample_at(moved), Some((0.0, 0.0)));
     }
 }
