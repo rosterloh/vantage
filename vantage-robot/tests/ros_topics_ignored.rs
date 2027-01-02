@@ -18,6 +18,7 @@ fn topics_set_without_ros_support_are_named_in_a_warning() {
         .env("VANTAGE_ROS_BATTERY_TOPIC", "/battery_state")
         .env("VANTAGE_ROS_DIAGNOSTICS_TOPIC", "")
         .env("VANTAGE_ROS_JOINT_STATES_TOPIC", "/joint_states")
+        .env("VANTAGE_CMD_VEL_TOPIC", "/cmd_vel")
         // Checked after the topics, and stops the robot so that this test ends.
         .env("VANTAGE_INTERFACES", "not-an-address")
         .output()
@@ -28,4 +29,5 @@ fn topics_set_without_ros_support_are_named_in_a_warning() {
         log.contains("ignoring VANTAGE_ROS_BATTERY_TOPIC, VANTAGE_ROS_JOINT_STATES_TOPIC:"),
         "{log}"
     );
+    assert!(log.contains("ignoring VANTAGE_CMD_VEL_TOPIC:"), "{log}");
 }

@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+// the ROS entry points are wired only under --features ros; the logic is unit-tested either way
+mod cmd_vel;
 mod control;
 mod discovery;
 mod ice;
@@ -48,6 +51,26 @@ async fn run() -> Result<()> {
     let token = std::env::var("VANTAGE_COORDINATOR_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
+
+    // Driving the base from teleop over cmd_vel: off unless a topic is
+    // configured; a topic without (valid) limits refuses to start here rather
+    // than drive unbounded.
+    #[cfg(feature = "ros")]
+    let cmd_vel = cmd_vel::CmdVel::from_env()?;
+    #[cfg(not(feature = "ros"))]
+    let cmd_vel = {
+        if std::env::var(cmd_vel::TOPIC_VAR)
+            .ok()
+            .filter(|t| !t.is_empty())
+            .is_some()
+        {
+            tracing::warn!(
+                "ignoring {}: cmd_vel driving needs vantage-robot built with --features ros",
+                cmd_vel::TOPIC_VAR
+            );
+        }
+        None
+    };
 
     // ICE is fetched from the coordinator, but on the offline LAN path the coordinator
     // is unreachable — fall back to STUN-only (host candidates carry the LAN).
@@ -128,7 +151,7 @@ async fn run() -> Result<()> {
     #[cfg(feature = "ros")]
     let robot_state = {
         let limit = tokio::spawn(limit_held_stop(ShutdownSignal::new()?));
-        let started = ros::start(&media, &metrics);
+        let started = ros::start(&media, &metrics, cmd_vel.clone());
         // Awaited, so the limit cannot cut anything short after ROS setup.
         limit.abort();
         let _ = limit.await;
@@ -188,8 +211,14 @@ async fn run() -> Result<()> {
                      anyone on the network can teleop this robot and open its tunnels"
                 );
             }
-            let direct_port =
-                discovery::serve_direct(media.clone(), stop.clone(), auth, robot_state).await?;
+            let direct_port = discovery::serve_direct(
+                media.clone(),
+                stop.clone(),
+                auth,
+                robot_state,
+                cmd_vel.clone(),
+            )
+            .await?;
             match discovery::advertise(&robot_info, direct_port, &addrs) {
                 Ok(daemon) => Some(daemon),
                 Err(e) => {
@@ -220,7 +249,17 @@ async fn run() -> Result<()> {
             Ok(ws) => {
                 down = false;
                 tracing::info!("registered as {id}");
-                if serve(ws, &media, &stop, &mut sampler, &metrics, &mut shutdown).await {
+                if serve(
+                    ws,
+                    &media,
+                    &stop,
+                    &mut sampler,
+                    &metrics,
+                    &mut shutdown,
+                    &cmd_vel,
+                )
+                .await
+                {
                     break;
                 }
                 tracing::warn!("coordinator link lost — redialling every {REDIAL:?}");
@@ -272,12 +311,13 @@ async fn serve(
     sampler: &mut Sampler,
     metrics: &RobotMetrics,
     shutdown: &mut ShutdownSignal,
+    cmd_vel: &Option<Arc<cmd_vel::CmdVel>>,
 ) -> bool {
     let (mut tx, mut rx) = ws.split();
     // Sessions whose telemetry data channel is open.
     let mut dc_open: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
     // Teleop disconnect failsafe: no command is acted on unless its session is live.
-    let mut control = control::Control::new(stop.clone());
+    let mut control = control::Control::new(stop.clone(), cmd_vel.clone());
     // Shared, session-tagged event channel: every Consumer forwards its PeerEvents
     // here so the single loop below selects over all consumers at once.
     let (events_tx, mut events_rx) =
@@ -337,6 +377,9 @@ async fn serve(
                         }
                         control.watchdog.disarm(&s);
                         control.freshness.forget(&s);
+                        if let Some(cv) = &control.cmd_vel {
+                            cv.on_session_lost(&s);
+                        }
                         tracing::warn!("safe-state entered: {s} (disconnect)");
                         dc_open.remove(&s);
                         lane_telemetry.remove(&s);
@@ -391,8 +434,12 @@ async fn serve(
             }
             _ = watchdog_tick.tick() => {
                 for (s, reason) in control.watchdog.tick(std::time::Instant::now()) {
-                    // Neutral command held for this session (no actuator in the PoC).
                     tracing::warn!("safe-state entered: {s} ({reason})");
+                    // If this session was driving, cmd_vel zeroes for its window
+                    // and then goes silent; teleop from it is no longer acted on.
+                    if let Some(cv) = &control.cmd_vel {
+                        cv.on_session_lost(&s);
+                    }
                 }
             }
             _ = heartbeat.tick() => {
@@ -439,6 +486,9 @@ async fn serve(
     for (s, c) in consumers.drain() {
         control.watchdog.disarm(&s);
         control.freshness.forget(&s);
+        if let Some(cv) = &control.cmd_vel {
+            cv.on_session_lost(&s);
+        }
         media.remove_consumer(c);
     }
     received_shutdown

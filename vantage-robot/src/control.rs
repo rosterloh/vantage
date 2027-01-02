@@ -7,6 +7,7 @@ use std::time::Instant;
 use tokio::sync::watch;
 use vantage_protocol::{Command, CommandResult, ControlEnvelope, ControlMsg, SessionId, Teleop};
 
+use crate::cmd_vel::{CmdVel, Refusal};
 use crate::safety::{Admit, Freshness, Watchdog};
 
 /// Robot-wide software stop, shared by every path: set by `Stop`, cleared only by
@@ -30,7 +31,8 @@ impl StopLatch {
         self.0.subscribe()
     }
 
-    fn set(&self, latched: bool) {
+    /// With a drive configured, latch through [`CmdVel::on_stop`] instead.
+    pub(crate) fn set(&self, latched: bool) {
         self.0
             .send_if_modified(|cur| std::mem::replace(cur, latched) != latched);
     }
@@ -41,15 +43,19 @@ pub struct Control {
     pub freshness: Freshness,
     epoch: Instant,
     stop: StopLatch,
+    /// The teleop drive, when a cmd_vel topic is configured: fresh `Move`s
+    /// become its command; `Stop`, lost sessions and a lack of `Move`s release it.
+    pub cmd_vel: Option<Arc<CmdVel>>,
 }
 
 impl Control {
-    pub fn new(stop: StopLatch) -> Self {
+    pub fn new(stop: StopLatch, cmd_vel: Option<Arc<CmdVel>>) -> Self {
         Self {
             watchdog: Watchdog::default(),
             freshness: Freshness::default(),
             epoch: Instant::now(),
             stop,
+            cmd_vel,
         }
     }
 
@@ -71,7 +77,7 @@ impl Control {
                 // SAFETY GATE: only act while the session is live and the robot
                 // isn't stopped; otherwise hold the neutral command.
                 if self.watchdog.is_live(s) && !self.stop.is_latched() {
-                    act_on_teleop(s, teleop);
+                    self.act_on_teleop(s, teleop);
                 }
             }
             verdict => tracing::warn!("dropping control from {s}: {verdict:?} (seq {})", env.seq),
@@ -99,10 +105,14 @@ impl Control {
 
     /// Run a command; `id` is echoed in the result.
     pub fn execute(&mut self, s: &SessionId, id: u64, cmd: Command) -> CommandResult {
-        // The PoC has no actuator: holding neutral means not acting on teleop.
+        // Holding neutral means not acting on teleop; with a drive configured,
+        // the latest command is also zeroed for its window, then released.
         match cmd {
             Command::Stop => {
-                self.stop.set(true);
+                match &self.cmd_vel {
+                    Some(cv) => cv.on_stop(&self.stop),
+                    None => self.stop.set(true),
+                }
                 tracing::warn!("stop from {s}: holding neutral for every operator until resume");
             }
             Command::Resume => {
@@ -112,17 +122,41 @@ impl Control {
         }
         CommandResult { id, result: Ok(()) }
     }
-}
 
-/// Act on a live teleop command. The PoC has no actuator, so "acting" means logging
-/// the command (a real robot would drive its motion layer here). KeepAlive carries no
-/// motion — it only re-armed the watchdog at the call site.
-fn act_on_teleop(session: &SessionId, msg: Teleop) {
-    match msg {
-        Teleop::Move { linear, angular } => {
-            tracing::info!("acting on control {session}: move linear={linear} angular={angular}");
+    /// Act on a live teleop command: a fresh `Move` becomes the drive command
+    /// (or is refused), a `KeepAlive` carries no motion — it only re-armed the
+    /// watchdog at the call site and does not refresh the drive command.
+    fn act_on_teleop(&self, session: &SessionId, msg: Teleop) {
+        match msg {
+            Teleop::Move { linear, angular } => {
+                let Some(cmd_vel) = &self.cmd_vel else {
+                    tracing::info!(
+                        "acting on control {session}: move linear={linear} angular={angular}"
+                    );
+                    return;
+                };
+                match cmd_vel.on_move(session, linear, angular, &self.stop) {
+                    Ok(()) => {
+                        tracing::info!(
+                            "acting on control {session}: move linear={linear} angular={angular}"
+                        )
+                    }
+                    Err(Refusal::NonFinite) => {
+                        tracing::warn!(
+                            "rejecting control from {session}: move values must be finite"
+                        )
+                    }
+                    // Another path's stop landed after the gate in `on_teleop`.
+                    Err(Refusal::Stopped) => {}
+                    Err(Refusal::LeaseHeld(holder)) => {
+                        tracing::warn!(
+                            "rejecting control from {session}: {holder} holds the drive lease"
+                        )
+                    }
+                }
+            }
+            Teleop::KeepAlive => {}
         }
-        Teleop::KeepAlive => {}
     }
 }
 
@@ -142,7 +176,7 @@ mod tests {
     #[test]
     fn commands_are_refused_on_the_teleop_channel_and_vice_versa() {
         let s = SessionId("s".into());
-        let mut c = Control::new(StopLatch::default());
+        let mut c = Control::new(StopLatch::default(), None);
         c.stop.set(false);
         c.watchdog.arm(s.clone(), Instant::now());
         assert_eq!(c.on_command(&s, &env(1, Teleop::KeepAlive.into())), None);
@@ -155,7 +189,7 @@ mod tests {
     #[test]
     fn stop_answers_and_fences_older_teleop() {
         let s = SessionId("s".into());
-        let mut c = Control::new(StopLatch::default());
+        let mut c = Control::new(StopLatch::default(), None);
         assert_eq!(
             c.on_command(&s, &env(5, Command::Stop.into())),
             Some(CommandResult {
@@ -170,7 +204,10 @@ mod tests {
     fn stop_latches_every_path_until_resume() {
         let latch = StopLatch::default();
         latch.set(false);
-        let (mut lane, mut lan) = (Control::new(latch.clone()), Control::new(latch.clone()));
+        let (mut lane, mut lan) = (
+            Control::new(latch.clone(), None),
+            Control::new(latch.clone(), None),
+        );
         lane.execute(&SessionId("lane".into()), 1, Command::Stop);
         // Another path's teleop keeps its watchdog fed but must not act.
         let s = SessionId("op".into());
@@ -196,7 +233,7 @@ mod tests {
     fn starts_latched_until_a_resume() {
         let latch = StopLatch::default();
         assert!(latch.is_latched());
-        let mut c = Control::new(latch.clone());
+        let mut c = Control::new(latch.clone(), None);
         c.execute(&SessionId("s".into()), 1, Command::Resume);
         assert!(!latch.is_latched());
     }
@@ -205,7 +242,10 @@ mod tests {
     fn second_operator_sees_the_first_ones_stop_and_can_resume_it() {
         let latch = StopLatch::default();
         latch.set(false);
-        let (mut first, mut second) = (Control::new(latch.clone()), Control::new(latch.clone()));
+        let (mut first, mut second) = (
+            Control::new(latch.clone(), None),
+            Control::new(latch.clone(), None),
+        );
         let mut second_changes = latch.subscribe();
 
         first.on_command(&SessionId("a".into()), &env(1, Command::Stop.into()));
@@ -221,5 +261,92 @@ mod tests {
         assert!(!latch.is_latched());
         assert!(first_changes.has_changed().unwrap());
         assert!(!*first_changes.borrow_and_update());
+    }
+
+    #[test]
+    fn a_second_driver_is_refused_while_the_first_holds_the_drive_lease() {
+        use crate::cmd_vel::Limits;
+        use crate::safety::CONTROL_TIMEOUT;
+        use std::time::Duration;
+        let cv = CmdVel::new(
+            "/cmd",
+            Limits {
+                max_linear: 0.6,
+                max_angular: 0.3,
+            },
+        );
+        let mut c = Control::new(StopLatch::default(), Some(cv.clone()));
+        // The latch starts closed; teleop only acts after a Resume.
+        c.stop.set(false);
+        let (a, b) = (SessionId("a".into()), SessionId("b".into()));
+        c.watchdog.arm(a.clone(), Instant::now());
+        c.watchdog.arm(b.clone(), Instant::now());
+        let move_ = |linear, angular| Teleop::Move { linear, angular }.into();
+
+        c.on_teleop(&a, &env(1, move_(1.0, 0.0)));
+        assert_eq!(cv.sample(), Some((0.6, 0.0)));
+        // A second operator's move is refused; the first one's command stands.
+        c.on_teleop(&b, &env(1, move_(-1.0, 1.0)));
+        assert_eq!(cv.sample(), Some((0.6, 0.0)));
+        // The leasing driver can still update its own command.
+        c.on_teleop(&a, &env(2, move_(0.0, 0.5)));
+        assert_eq!(cv.sample(), Some((0.0, 0.15)));
+        // When the driver's watchdog trips, the lease is released: zero for the
+        // window, then the next mover takes over.
+        let trip_at = Instant::now() + CONTROL_TIMEOUT + Duration::from_millis(1);
+        for (s, _) in c.watchdog.tick(trip_at) {
+            cv.on_session_lost(&s);
+        }
+        assert_eq!(cv.sample(), Some((0.0, 0.0)));
+        c.on_teleop(&b, &env(2, move_(1.0, 0.0)));
+        assert_eq!(cv.sample(), Some((0.6, 0.0)));
+    }
+
+    /// A drive, two paths sharing it and its latch, and a live session on the first.
+    fn driven() -> (Arc<CmdVel>, Control, Control, SessionId) {
+        let cv = CmdVel::new(
+            "/cmd",
+            crate::cmd_vel::Limits {
+                max_linear: 0.6,
+                max_angular: 0.3,
+            },
+        );
+        let latch = StopLatch::default();
+        latch.set(false);
+        let mut lan = Control::new(latch.clone(), Some(cv.clone()));
+        let lane = Control::new(latch, Some(cv.clone()));
+        let s = SessionId("op".into());
+        lan.watchdog.arm(s.clone(), Instant::now());
+        (cv, lan, lane, s)
+    }
+
+    const FORWARD: Teleop = Teleop::Move {
+        linear: 1.0,
+        angular: 0.0,
+    };
+
+    #[test]
+    fn keepalives_alone_do_not_keep_a_move_alive() {
+        use crate::safety::CONTROL_TIMEOUT;
+        use std::time::Duration;
+        let (cv, mut lan, _, s) = driven();
+        lan.on_teleop(&s, &env(1, FORWARD.into()));
+        let expired = Instant::now() + CONTROL_TIMEOUT + Duration::from_millis(1);
+        // The release was lost; keepalives follow, later than the move.
+        std::thread::sleep(Duration::from_millis(5));
+        lan.on_teleop(&s, &env(3, Teleop::KeepAlive.into()));
+        assert!(lan.watchdog.is_live(&s));
+        assert_eq!(cv.sample_at(expired), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_move_past_the_latch_check_cannot_drive_after_a_stop() {
+        let (cv, mut lan, mut lane, s) = driven();
+        lan.on_teleop(&s, &env(1, FORWARD.into()));
+        assert_eq!(cv.sample(), Some((0.6, 0.0)));
+        // The LAN path has passed the gate in `on_teleop` when the lane stops.
+        lane.execute(&SessionId("lane".into()), 1, Command::Stop);
+        lan.act_on_teleop(&s, FORWARD);
+        assert_eq!(cv.sample(), Some((0.0, 0.0)));
     }
 }

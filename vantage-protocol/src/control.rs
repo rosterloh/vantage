@@ -12,8 +12,12 @@ pub const COMMAND_LABEL: &str = "command";
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Teleop {
     /// Normalized teleop command; `linear` and `angular` each in [-1.0, 1.0].
+    /// Positive `linear` is forward; positive `angular` turns right (clockwise from
+    /// above), the opposite of ROS. Repeat it while it should hold: the robot stops
+    /// driving when no `Move` arrives for 500 ms.
     Move { linear: f32, angular: f32 },
-    /// Liveness beat so the watchdog does not trip during an idle hold.
+    /// Liveness beat so the watchdog does not trip while idle. It does not keep an
+    /// earlier `Move` going.
     KeepAlive,
 }
 
